@@ -186,6 +186,19 @@ class OpenTSLMSP(Adapter):
             OpenTSLM._get_base_llm_id = old
 
     @staticmethod
+    @contextlib.contextmanager
+    def _checkpoint_on_cpu(torch):
+        """opentslm reads a Flamingo checkpoint straight onto the GPU (load_from_file: map_location=self.device), next
+        to the model it fills: for the 3B model the two fp32 copies exceed 44 GB. Read it into CPU memory instead;
+        load_state_dict copies each tensor to the model's device, so the weights are the same."""
+        load = torch.load
+        torch.load = lambda *a, **kw: load(*a, **{**kw, 'map_location': 'cpu'})
+        try:
+            yield
+        finally:
+            torch.load = load
+
+    @staticmethod
     def multi(sample: Sample) -> bool:
         """Records with vitals or labs take series_prompts.OpenTSLMSeriesBuilder; the rest keep FusedPromptBuilder."""
         return 'v' in sample.signals or 'l' in sample.signals
@@ -495,7 +508,7 @@ class OpenTSLMFlamingo(OpenTSLMSP):
             raise RuntimeError(f'open-flamingo {version("open-flamingo")} installed; OpenTSLM-Flamingo needs 2.x: '
                                f'run `uv run --no-sync mmd setup open-flamingo`')
         self.torch = torch
-        with self._base_llm(OpenTSLM):
+        with self._base_llm(OpenTSLM), self._checkpoint_on_cpu(torch):
             self.model = OpenTSLM.load_pretrained(self.hf_id, device=device)
         self.model.eval()
         self.attention = self._set_attention(self.model.llm.lang_encoder)
