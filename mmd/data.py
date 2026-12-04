@@ -36,7 +36,7 @@ from .modsets import MOD_NAMES, NOTE, ModalitySet
 
 # Every x_* table already holds the union of all levels (download/bq_export.py)
 TABLES = ["cohort", "x_stays", "stay_summary", "analysis_dataset",
-          "x_vitals", "x_labs", "x_notes", "x_ecg", "x_cxr", "x_file_manifest"]
+          "x_vitals", "x_labs", "x_notes", "x_ecg", "x_ecg_machine", "x_cxr", "x_file_manifest"]
 
 # Vitals: x_vitals.label -> (channel, unit, plausible range). Values outside the range are charting errors and
 # count as not measured.
@@ -503,7 +503,9 @@ class EcgLoader:
         idx = [pos[l.lower()] for l in self.leads]
         sig = rec.p_signal[:, idx].astype(np.float64)         # (L, K), kept in this layout (values is its .T view)
         sig.setflags(write=False)                             # cached and shared: prepare() works on a copy
-        return Bundle(sig.T, list(self.leads), [rec.units[i] for i in idx], float(rec.fs))
+        # info['record']: which ECG this is (its study_id is the file name), for views keyed on the study such as
+        # the machine readout of the -tsfeat models; the signal itself is untouched
+        return Bundle(sig.T, list(self.leads), [rec.units[i] for i in idx], float(rec.fs), info=dict(record=record))
 
 
 class VitalsLoader:

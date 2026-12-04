@@ -14,7 +14,7 @@ const SOURCES = {
     "pharmacy",
     "omr",
   ],
-  mimiciv_ecg: ["record_list"],
+  mimiciv_ecg: ["record_list", "machine_measurements"],
   mimiciv_note: ["radiology", "radiology_detail"],
   mimic_cxr_jpg: ["metadata"],
 };
