@@ -41,7 +41,9 @@ class TierCohort:
     """
 
     def __init__(self, ad: pd.DataFrame, level: str, slots: Dict[str, pd.DataFrame],
-                 n_splits: int = 5, fold_seed: int = 0):
+                 n_splits: int = 5, fold_seed: int = 0, only=None):
+        """only: if given, recipients are limited to these stay_ids (e.g. another cohort version's recipients, so
+        a rebuild under new slot rules keeps the same patients, and with them the same folds and donor plans)."""
         self.level, self.slots = level, slots
         self.mods = list(canonical(slots))
         if ad is None:                                       # filled by from_tables()
@@ -60,6 +62,8 @@ class TierCohort:
             d[f'{m}_has_last'] = d[f'{m}_last'].notna() & ((d.rep_mask.astype(int) & MOD_BIT[m]) > 0)
         self.all = d.reset_index(drop=True)
         keep = np.all([d[f'{m}_first'].notna() for m in self.mods], axis=0)
+        if only is not None:
+            keep &= d.stay_id.isin(set(only)).to_numpy()
         t = d[keep].reset_index(drop=True)
         if len(t) < n_splits:
             got = {m: f"{len(slots[m]):,} stays with a {m} record, {d[f'{m}_first'].notna().sum():,} of them "
@@ -212,14 +216,22 @@ class Manifest:
         c = self.model_configs() if model_level else self.configs
         return c[c.factor == ''].reset_index(drop=True)
 
+    DEFAULT_SLOT_RULES = {'cxr_slot': 'latest', 'cxr_note': 'radiology'}
+
     @staticmethod
-    def digest(configs: pd.DataFrame, cohorts: Dict[str, TierCohort]) -> str:
+    def digest(configs: pd.DataFrame, cohorts: Dict[str, TierCohort], slot_rules: dict = None) -> str:
+        """Records, stays and folds; plus the slot rules when they are not the original ones. Record ids name
+        slots (`n:first`), not the records behind them, so a cohort built under other slot rules would otherwise
+        hash like the original and its runs could be mistaken for the original's."""
         h = hashlib.sha256()
         for r in sorted(set(configs.record)):
             h.update(r.encode()); h.update(b'\n')
         for lv in sorted(cohorts):
             t = cohorts[lv].table
             h.update(t[['stay_id', 'fold']].sort_values('stay_id').to_csv(index=False).encode())
+        rules = {**Manifest.DEFAULT_SLOT_RULES, **(slot_rules or {})}
+        if rules != Manifest.DEFAULT_SLOT_RULES:
+            h.update(f'slot_rules {sorted(rules.items())}'.encode())
         return h.hexdigest()[:16]
 
     def save(self, path):
@@ -251,7 +263,7 @@ class Manifest:
                                   plan=fsio.read_csv(f'{path}/donor_plan_{modset.name}_{lv}.csv'))
         configs = fsio.read_parquet(f'{path}/configs.parquet')
         m = cls(modset, cohorts, plans, configs, meta)
-        got = cls.digest(configs, cohorts)
+        got = cls.digest(configs, cohorts, meta.get('slot_rules'))
         if got != meta['hash']:
             raise ValueError(f'manifest {path}: content hash {got} != recorded {meta["hash"]} (edited by hand?)')
         if verbose:

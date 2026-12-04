@@ -94,15 +94,17 @@ class Zoo:
 
     # ── define: the frozen cohort manifest ───────────────────────────────────
     def build_cohort(self, modset: str, donor_plan_dir=None, pins=None, note_chest_only=False, strategies=None,
-                     max_order=None, force=False) -> Manifest:
+                     max_order=None, force=False, recipients_from=None) -> Manifest:
         from .data import Tables, slots_for
         ms = self.sets[modset]
         out = self.cfg.cohort_dir(ms.name)
         if fsio.exists(f'{out}/manifest.json') and not force:
             raise FileExistsError(f'{out} already has a manifest; a cohort version is frozen (use a new --cohort)')
         tables = Tables(self.cfg)
-        slots = slots_for(ms, tables, note_chest_only, fsio.read_csv(pins) if pins else None)
-        m = build_manifest(self.cfg, ms, tables.get('analysis_dataset'), slots, donor_plan_dir, strategies, max_order)
+        slots = slots_for(ms, tables, note_chest_only, fsio.read_csv(pins) if pins else None,
+                          cxr_slot=self.cfg.cxr_slot, cxr_note=self.cfg.cxr_note)
+        m = build_manifest(self.cfg, ms, tables.get('analysis_dataset'), slots, donor_plan_dir, strategies, max_order,
+                           recipients_from=recipients_from)
         m.save(out)
         self._manifests[ms.name] = m
         print(pd.concat([c.summary() for c in m.cohorts.values()]).to_string(index=False))

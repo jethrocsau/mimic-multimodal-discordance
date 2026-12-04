@@ -194,9 +194,10 @@ def note_rows(tables: Tables, chest_only=False):
     return notes[['stay_id', 'phase', 'hours_from_icu_admit', 'note_id']]
 
 
-def slots_x(tables: Tables, pins: pd.DataFrame = None, verbose=True, **_):
+def slots_x(tables: Tables, pins: pd.DataFrame = None, verbose=True, cxr_slot: str = 'latest', **_):
+    """first = the latest (cxr_slot='latest', the original rule) or earliest frontal baseline film."""
     rows, image_path = cxr_rows(tables, verbose)
-    t = pick_slots(rows, 'dicom_id', first='latest', prefer='frontal')
+    t = pick_slots(rows, 'dicom_id', first=cxr_slot, prefer='frontal')
     if pins is not None:
         n = apply_pins(t, pins, 'dicom_id', valid=set(image_path))
         if verbose:
@@ -213,6 +214,31 @@ def slots_e(tables: Tables, verbose=True, **_):
 
 def slots_n(tables: Tables, note_chest_only=False, **_):
     return pick_slots(note_rows(tables, note_chest_only), 'note_id', first='earliest')
+
+
+def cxr_report_paths(tables: Tables, verbose=True) -> Dict[int, str]:
+    """study_id -> the MIMIC-CXR free-text report of that study (its full path), for reports that exist."""
+    m = tables.file_manifest()
+    r = m[m.file_role == 'cxr_report_txt'].drop_duplicates('record_id')
+    ok = available(r.local_path, tables.cfg.raw)
+    if verbose:
+        print(f"{len(r):,} MIMIC-CXR reports in the manifest, {r.local_path.isin(ok).sum():,} found under {tables.cfg.raw}")
+    r = r[r.local_path.isin(ok)]
+    return dict(zip(r.record_id.astype('int64'), r.local_path))
+
+
+def slots_n_film_report(tables: Tables, x_slots: pd.DataFrame, verbose=True) -> pd.DataFrame:
+    """The note slots of a set with a CXR when the note is the film's own report (cxr_note='film_report'): each CXR
+    slot's dicom_id -> its study -> that study's MIMIC-CXR report, so note and image always describe one exam. A slot
+    whose study has no report stays empty (that stay is then not a recipient)."""
+    rows, _ = cxr_rows(tables, verbose=False)
+    study = rows.drop_duplicates('dicom_id').set_index('dicom_id').study_id.astype('int64')
+    report = cxr_report_paths(tables, verbose)
+    out = x_slots.apply(lambda col: col.map(study).map(report))
+    if verbose:
+        print(f"film-report notes: {out['first'].notna().sum():,} of {x_slots['first'].notna().sum():,} first films "
+              f"have their study's report")
+    return out
 
 
 def slots_v(tables: Tables, verbose=True, **_):
@@ -242,16 +268,26 @@ SLOT_BUILDERS = {'x': slots_x, 'e': slots_e, 'n': slots_n, 'v': slots_v, 'l': sl
 
 
 def slots_for(modset: ModalitySet, tables: Tables, note_chest_only=False, pins: pd.DataFrame = None,
-              verbose=True) -> Dict[str, pd.DataFrame]:
-    """The slot table of every modality in the set: {mod: DataFrame(index stay_id; first, last)}."""
+              verbose=True, cxr_slot: str = 'latest', cxr_note: str = 'radiology') -> Dict[str, pd.DataFrame]:
+    """The slot table of every modality in the set: {mod: DataFrame(index stay_id; first, last)}.
+    cxr_slot / cxr_note (Config): which film fills the CXR slot, and, in a set with a CXR and a note, whether the
+    note is the earliest radiology report ('radiology') or the CXR slot's own MIMIC-CXR report ('film_report')."""
     missing = [m for m in modset.mods if m not in SLOT_BUILDERS]
     if missing:
         raise NotImplementedError(f'{modset.name}: no slot table for {[MOD_NAMES[m] for m in missing]} yet '
                                   f'(add a builder to data.SLOT_BUILDERS)')
     if pins is not None and 'x' not in modset.mods:
         raise ValueError('--pins pins CXR slots; this set has no CXR')
-    return {m: SLOT_BUILDERS[m](tables, note_chest_only=note_chest_only, pins=pins, verbose=verbose)
-            for m in modset.mods}
+    film_report = cxr_note == 'film_report' and {'x', NOTE} <= set(modset.mods)
+    if film_report and note_chest_only:
+        raise ValueError('note_chest_only picks among radiology reports; cxr_note=film_report already uses the '
+                         "film's own report")
+    out = {m: SLOT_BUILDERS[m](tables, note_chest_only=note_chest_only, pins=pins, verbose=verbose,
+                               cxr_slot=cxr_slot)
+           for m in modset.mods if not (film_report and m == NOTE)}
+    if film_report:
+        out[NOTE] = slots_n_film_report(tables, out['x'], verbose)
+    return {m: out[m] for m in modset.mods}
 
 
 def signal_loader(tables: Tables, mod: str):
@@ -288,6 +324,21 @@ class NotesLoader:
         self.max_chars, self.keep_sections = max_chars, keep_sections
         n = notes.drop_duplicates("note_id")
         self.raw = dict(zip(n.note_id, n.text.astype(str)))
+        self._reports = {}
+
+    @staticmethod
+    def is_report_path(note_id) -> bool:
+        """A note slot that holds a MIMIC-CXR report file (cxr_note='film_report') instead of a MIMIC-IV note_id."""
+        return isinstance(note_id, str) and note_id.endswith('.txt') and '/mimic-cxr/' in note_id
+
+    def _report(self, path: str) -> Optional[str]:
+        if path not in self._reports:
+            try:
+                with fsio.open_(path, 'rb') as f:
+                    self._reports[path] = f.read().decode('utf-8', 'ignore')
+            except FileNotFoundError:
+                self._reports[path] = None
+        return self._reports[path]
 
     def sections(self, text: str) -> Dict[str, str]:
         heads = list(self.HEAD.finditer(text))
@@ -298,7 +349,7 @@ class NotesLoader:
         return out
 
     def text(self, note_id) -> str:
-        raw = self.raw.get(note_id)
+        raw = self._report(note_id) if self.is_report_path(note_id) else self.raw.get(note_id)
         if raw is None:
             raise KeyError(f"note {note_id} not found")
         if self.keep_sections:

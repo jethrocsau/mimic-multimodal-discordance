@@ -153,10 +153,13 @@ def cohort_build(modset: str = ModsetOpt, cohort: Optional[str] = CohortOpt, def
                  strategies: Optional[str] = StrategiesOpt, max_order: Optional[int] = MaxOrderOpt,
                  donor_plans: Optional[str] = typer.Option(None, help='folder with donor_plan_<set>_<L>.csv to reuse'),
                  pins: Optional[str] = typer.Option(None, help='slot_pins_x.csv from the S3 repair'),
-                 note_chest_only: bool = False, force: bool = False):
-    """Tiers, fixed folds, donors and every configuration, frozen under {root}/cohort/<version>/<set>/."""
+                 note_chest_only: bool = False, force: bool = False,
+                 recipients_from: Optional[str] = typer.Option(None, help="a cohort folder whose recipients (and so "
+                                                               "folds) each tier keeps, e.g. after new slot rules")):
+    """Tiers, fixed folds, donors and every configuration, frozen under {root}/<version>/cohort/<set>/. Slot rules
+    come from the settings: cxr_slot (latest | earliest film) and cxr_note (radiology | film_report)."""
     _run(_zoo(cohort, define).build_cohort, modset, donor_plans, pins, note_chest_only, _list(strategies),
-         max_order, force)
+         max_order, force, recipients_from)
 
 
 # ── index and weights ────────────────────────────────────────────────────────

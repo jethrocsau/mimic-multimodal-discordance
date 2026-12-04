@@ -36,6 +36,13 @@ class Config:
     modsets: Dict[str, Tuple[str, ...]] = field(default_factory=dict)   # name -> modalities, on top of built-ins
     strategies: Tuple[str, ...] = ('all',)      # perturbation strategies (perturb.STRATEGIES) to build and run
     max_order: int = 2                          # at most this many modalities perturbed at once
+    cxr_slot: str = 'latest'                    # which baseline frontal film fills the CXR slot: latest | earliest
+    cxr_note: str = 'radiology'                 # the note of a set with a CXR: 'radiology' (the earliest baseline
+                                                # radiology report, any exam) | 'film_report' (the MIMIC-CXR report
+                                                # of the CXR slot's own study: note and image are one exam)
+    encoders_root: str = ''                     # standalone-encoder source embeddings: '' = {emb}/encoders of this
+                                                # version; a path (e.g. gs://<bucket>/v1/emb/encoders) reads them from
+                                                # there (staged subsets are still written under this version)
     results_run: str = ''                   # '' = the results folders; a name = results/runs/<name>/..., so a
                                                 # re-analysis never overwrites them (MMD_RESULTS_RUN=<name>)
 
@@ -108,4 +115,8 @@ def load(path: str = 'mmd.toml', **overrides) -> Config:
     cfg.levels = tuple(cfg.levels)
     cfg.strategies = tuple([cfg.strategies] if isinstance(cfg.strategies, str) else cfg.strategies)
     cfg.modsets = {k: tuple(v) for k, v in dict(cfg.modsets).items()}
+    if cfg.cxr_slot not in ('latest', 'earliest'):
+        raise ValueError(f'cxr_slot = {cfg.cxr_slot!r}: use latest or earliest')
+    if cfg.cxr_note not in ('radiology', 'film_report'):
+        raise ValueError(f'cxr_note = {cfg.cxr_note!r}: use radiology or film_report')
     return cfg
