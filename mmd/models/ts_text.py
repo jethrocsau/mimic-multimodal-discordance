@@ -6,7 +6,10 @@ output? Each backbone is matched to a series model:
     qwen3-8b-tsfeat             Qwen3-8B, the LLM inside chatts-8b (same weights before ChatTS's alignment)
     llama3.1-8b-tsfeat          Llama-3.1-8B-Instruct, the backbone of Zifan's text-only llama3.1-8b, which reads a
                                 short vitals summary and no ECG; it is left as it is
-and the ECG as measurements from the tracing (rate, rhythm, PR, QRS, QT / QTc, axis): its content, not its form.
+and the ECG as the cart's machine readout of the tracing (MIMIC-IV-ECG machine_measurements, pasted verbatim:
+interval time points, axes, acquisition settings, automated statements): its content, not its form. Until
+2026-11-19 the -tsfeat runs read neurokit2 measurements instead (lead II delineation, implausible intervals); those
+records were regenerated under the same names.
 (TextSeriesLLM can also write the 12 leads out as numbers, ecg_text = 'raw', but no model is registered with it
 for now: ~10k tokens per ECG, ~25x the cost.)
 Vitals are the hourly grid (every hourly value), labs Zifan's clinical_text lines, the report as written.
@@ -17,19 +20,21 @@ encoder output to replace).
 """
 from .. import series_prompts as SP
 from .base import Sample, register
-from .series_text import ecg_features_text, ecg_raw_text, vitals_grid
+from .series_text import ecg_machine_text, ecg_raw_text, vitals_grid
 from .text_llm import TextLLMAdapter
+
+ECG_TEXT = {'raw': ecg_raw_text, 'machine': ecg_machine_text}
 
 
 class TextSeriesLLM(TextLLMAdapter):
     """A chat LLM on the ECG, vitals, labs and report, all as text."""
     signal, modalities, default_modset = 'ecg', ('e', 'v', 'l', 'n'), 'ecg_notes'
-    ecg_text = 'raw'                   # 'raw' (numbers) | 'features' (measurements)
+    ecg_text = 'raw'                   # 'raw' (numbers) | 'machine' (the cart's readout, verbatim)
     chat_kwargs: dict = {}             # extra apply_chat_template arguments (Qwen3: thinking off)
 
     def blocks(self, sample: Sample) -> dict:
         e = sample.signals.get('e')
-        ecg = None if e is None else (ecg_raw_text(e) if self.ecg_text == 'raw' else ecg_features_text(e))
+        ecg = None if e is None else ECG_TEXT[self.ecg_text](e)
         return {'e': ecg, 'v': vitals_grid(sample.signals.get('v')),
                 'l': SP.labs_body(sample.signals['l']) if 'l' in sample.signals else None, 'n': sample.report}
 
@@ -60,8 +65,8 @@ class Llama31_8B_TSFeat(TextSeriesLLM):
     name = 'llama3.1-8b-tsfeat'
     hf_id = 'meta-llama/Llama-3.1-8B-Instruct'
     revision = 'main'                 # pin a commit once the smoke test passes
-    ecg_text = 'features'
-    meta = _meta('8B', 'as measurements')
+    ecg_text = 'machine'
+    meta = _meta('8B', 'as the machine readout')
 
 
 @register
@@ -70,5 +75,5 @@ class Qwen3_8B_TSFeat(TextSeriesLLM):
     hf_id = 'Qwen/Qwen3-8B'
     revision = 'main'                 # pin a commit once the smoke test passes
     chat_kwargs = dict(enable_thinking=False)
-    ecg_text = 'features'
-    meta = _meta('8B', 'as measurements')
+    ecg_text = 'machine'
+    meta = _meta('8B', 'as the machine readout')

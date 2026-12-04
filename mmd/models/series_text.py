@@ -1,28 +1,39 @@
 """Series modalities written out as text, for the text-only baselines of the series models (models/ts_text.py).
 
 A text LLM reads the same records the series models read, with no series encoder: the ECG and the vitals become
-numbers or measurements in the prompt. Every function is deterministic (fixed precision, '–' for missing).
+text in the prompt. Every function is deterministic (fixed precision, '–' for missing).
 
     vitals_grid(bundle)        the vitals window, one line per charted channel: every hourly value in order
     ecg_raw_text(bundle)       the 12 leads at 25 Hz (bin means of the 500 Hz record), 250 values per lead in mV
-    ecg_features_text(bundle)  measurements from the raw ECG (neurokit2 on lead II, axis from I and aVF): heart rate,
-                               rhythm regularity, PR, QRS, QT / QTc, frontal axis
+    ecg_machine_text(bundle)   the ECG cart's own readout of the tracing (MIMIC-IV-ECG machine_measurements, staged
+                               as x_ecg_machine), pasted field by field as recorded: interval time points, axes,
+                               acquisition settings and the automated statements
 
-The raw-number form is as close as text gets to what OpenTSLM and ChatTS are given; the measurements are what a
-reader of the tracing would take from it. Comparing the two separates the format (numbers an LLM cannot read as a
-waveform) from the content (what the waveform says).
+The machine readout is what the cart printed from this same tracing, measured by its own algorithm over all 12 leads.
+It is given verbatim (nothing derived, cleaned or reworded), so no formatting choice of ours enters the prompt; empty
+fields (unused report_k) are left out. It replaces the earlier neurokit2 measurements (lead II wavelet delineation),
+whose intervals were implausible on this cohort (median QRS ~149 ms, PR ~98 ms, PR down to 24 ms).
 """
-from collections import OrderedDict
 from threading import Lock
 
 import numpy as np
+import pandas as pd
 
 from .clinical_text import VITAL_NAMES, nice
 
 UNITS = {'degF': '°F', 'degC': '°C'}
 VITAL_DIGITS = {'temperature_f': 1}            # the rest in whole units
 ECG_HZ = 25
-_cache, _lock, CACHE = OrderedDict(), Lock(), 256
+
+MACHINE_TABLE = 'x_ecg_machine'
+MACHINE_FIELDS = ('rr_interval', 'p_onset', 'p_end', 'qrs_onset', 'qrs_end', 't_end', 'p_axis', 'qrs_axis', 't_axis',
+                  'bandwidth', 'filtering', *(f'report_{k}' for k in range(18)))
+MACHINE_HEADER = 'ECG machine readout, as recorded by the ECG cart (time points in ms, axes in degrees):'
+# runner.dry_run's synthetic ECG has no study: it is shown this fixed readout (a real cohort ECG's, study 46484598)
+SYNTHETIC = {'rr_interval': 652, 'p_onset': 40, 'p_end': 150, 'qrs_onset': 198, 'qrs_end': 274, 't_end': 572,
+             'p_axis': 39, 'qrs_axis': -1, 't_axis': 13, 'bandwidth': '0.005-150 Hz',
+             'filtering': '60 Hz notch Baseline filter', 'report_0': 'Sinus rhythm', 'report_2': 'Normal ECG'}
+_machine, _machine_lock = None, Lock()
 
 
 def _num(x, d=0):
@@ -60,82 +71,41 @@ def ecg_raw_text(bundle, hz: int = ECG_HZ):
     return '\n'.join(lines)
 
 
-def ecg_features(bundle) -> dict:
-    """Measurements from a raw 12-lead Bundle: hr (bpm), rr_cv, pr / qrs / qt / qtc (ms), axis (degrees); NaN where
-    the delineation fails. Cached by the record (bundle.info['record'])."""
-    key = (bundle.info or {}).get('record')
-    if key is not None:
-        with _lock:
-            if key in _cache:
-                _cache.move_to_end(key)
-                return _cache[key]
-    out = _measure(bundle)
-    if key is not None:
-        with _lock:
-            _cache[key] = out
-            while len(_cache) > CACHE:
-                _cache.popitem(last=False)
-    return out
+def machine_table() -> pd.DataFrame:
+    """x_ecg_machine indexed by study_id, read once per process from the staged snapshot (mmd data stage)."""
+    global _machine
+    with _machine_lock:
+        if _machine is None:
+            from .. import config, data
+            t = data.Tables(config.load()).get(MACHINE_TABLE)
+            if t.study_id.duplicated().any():
+                raise ValueError(f'{MACHINE_TABLE}: more than one row for some study_id')
+            _machine = t.set_index('study_id')
+    return _machine
 
 
-def _measure(bundle) -> dict:
-    import warnings
-
-    import neurokit2 as nk
-    fs = float(bundle.fs)
-    sig = {n.lower(): np.nan_to_num(np.asarray(x, float)) for n, x in zip(bundle.names, bundle.values)}
-    nan = float('nan')
-    out = dict(hr=nan, rr_cv=nan, pr=nan, qrs=nan, qt=nan, qtc=nan, axis=nan)
-    ii = sig.get('ii')
-    if ii is None or not np.any(ii):
-        return out
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        try:
-            clean = nk.ecg_clean(ii, sampling_rate=fs)
-            _, info = nk.ecg_peaks(clean, sampling_rate=fs)
-            r = np.asarray(info['ECG_R_Peaks'], int)
-        except Exception:
-            return out
-        if len(r) < 3:
-            return out
-        rr = np.diff(r) / fs
-        out['hr'] = 60.0 / float(np.median(rr))
-        out['rr_cv'] = float(np.std(rr) / np.mean(rr))
-        try:
-            _, w = nk.ecg_delineate(clean, r, sampling_rate=fs, method='dwt')
-            ms = lambda a, b: float(np.nanmedian((np.asarray(w[b], float) - np.asarray(w[a], float)) / fs * 1000))
-            out['pr'] = ms('ECG_P_Onsets', 'ECG_R_Onsets')
-            out['qrs'] = ms('ECG_R_Onsets', 'ECG_R_Offsets')
-            out['qt'] = ms('ECG_R_Onsets', 'ECG_T_Offsets')
-            out['qtc'] = out['qt'] / np.sqrt(float(np.median(rr)))
-        except Exception:
-            pass
-        lead_i, avf = sig.get('i'), sig.get('avf')
-        if lead_i is not None and avf is not None:
-            h = int(0.06 * fs)                       # +-60 ms around each R peak: the QRS complex
-            net = lambda x: float(np.mean([x[max(p - h, 0):p + h].max() + x[max(p - h, 0):p + h].min() for p in r]))
-            out['axis'] = float(np.degrees(np.arctan2(net(avf), net(lead_i))))
-    return {k: (v if v is None or np.isfinite(v) else nan) for k, v in out.items()}
+def study_id(bundle) -> int:
+    """The MIMIC-IV-ECG study of a loaded ECG: its record path ends in <study_id> (data.EcgLoader sets info['record'])."""
+    record = (bundle.info or {}).get('record')
+    if record is None:
+        raise ValueError('ECG bundle without info["record"]: cannot find its machine readout')
+    return int(str(record).rstrip('/').rsplit('/', 1)[-1])
 
 
-def ecg_features_text(bundle):
-    """ecg_features() as text lines, 'not measurable' where a value is missing."""
+def machine_readout(bundle) -> dict:
+    """{field: value} of the ECG's machine row as recorded, empty fields left out. A cohort ECG without a row is an
+    error (never a silent fallback)."""
+    if (bundle.info or {}).get('record') == 'synthetic-ecg':
+        return dict(SYNTHETIC)
+    sid, t = study_id(bundle), machine_table()
+    if sid not in t.index:
+        raise KeyError(f'ECG study {sid}: no row in {MACHINE_TABLE}')
+    row = t.loc[sid]
+    return {k: row[k] for k in MACHINE_FIELDS if not pd.isna(row[k])}
+
+
+def ecg_machine_text(bundle):
+    """The machine readout pasted as text: a fixed header, then one `field: value` line per recorded field."""
     if bundle is None:
         return None
-    f = ecg_features(bundle)
-    ms = lambda k: f'{f[k]:.0f} ms' if np.isfinite(f[k]) else 'not measurable'
-    rhythm = ('not measurable' if not np.isfinite(f['rr_cv']) else
-              f"{'regular' if f['rr_cv'] < 0.10 else 'irregular'} (RR interval variation {100 * f['rr_cv']:.0f}%)")
-    axis = f"{f['axis']:+.0f}°" if np.isfinite(f['axis']) else 'not measurable'
-    hr = f"{f['hr']:.0f} bpm" if np.isfinite(f['hr']) else 'not measurable'
-    return '\n'.join([
-        'Measured from the 12-lead tracing (10 s):',
-        f'Heart rate: {hr}',
-        f'Rhythm: {rhythm}',
-        f'PR interval: {ms("pr")}',
-        f'QRS duration: {ms("qrs")}',
-        f'QT interval: {ms("qt")}',
-        f'QTc (Bazett): {ms("qtc")}',
-        f'Frontal QRS axis: {axis}',
-    ])
+    return '\n'.join([MACHINE_HEADER] + [f'{k}: {v}' for k, v in machine_readout(bundle).items()])
