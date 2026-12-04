@@ -307,14 +307,14 @@ def status(modset: str = ModsetOpt, cohort: Optional[str] = CohortOpt, define: L
 
 @bq_app.command('link')
 def bq_link(modset: str = ModsetOpt, cohort: Optional[str] = CohortOpt, dataset: str = 'mmd_results'):
-    """BigQuery external tables over the parquet results (nothing loaded or copied)."""
+    """BigQuery external tables over each model's discordance tables (nothing loaded or copied)."""
     from google.cloud import bigquery
     from .zoo import TABLES
     cfg = _cfg(cohort)
     client = bigquery.Client(project=cfg.project, location=cfg.location)
     for k in TABLES:
         ext = bigquery.ExternalConfig('PARQUET')
-        ext.source_uris = [cfg._v('results', f'*/{modset}/{k}.parquet')]
+        ext.source_uris = [cfg.results_path(f'*/{modset}/{k}.parquet')]
         t = bigquery.Table(f'{cfg.project}.{dataset}.{k}_{cfg.cohort_version}_{modset}')
         t.external_data_configuration = ext
         client.create_table(t, exists_ok=True)

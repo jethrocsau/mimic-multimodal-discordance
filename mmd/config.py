@@ -36,6 +36,8 @@ class Config:
     modsets: Dict[str, Tuple[str, ...]] = field(default_factory=dict)   # name -> modalities, on top of built-ins
     strategies: Tuple[str, ...] = ('all',)      # perturbation strategies (perturb.STRATEGIES) to build and run
     max_order: int = 2                          # at most this many modalities perturbed at once
+    results_run: str = ''                   # '' = the results folders; a name = results/runs/<name>/..., so a
+                                                # re-analysis never overwrites them (MMD_RESULTS_RUN=<name>)
 
     # ── modality sets ───────────────────────────────────────────────────────
     def modset_registry(self, specs=()):
@@ -66,11 +68,14 @@ class Config:
     def emb_dir(self, model):
         return self._v('emb', model)
 
+    def results_path(self, *parts):
+        return self._v('results', *(('runs', self.results_run) if self.results_run else ()), *parts)
+
     def results_dir(self, model, modset):
-        return self._v('results', model, modset)
+        return self.results_path(model, modset)
 
     def zoo_dir(self):
-        return self._v('results', 'zoo')
+        return self.results_path('zoo')
 
     def fig_dir(self, model, modset):
         return self._v('figures', model, modset)
