@@ -1,3 +1,13 @@
 root = "gs://mimic-mmd"
 project = "ace-apex-508114-n9"
 cohort_version = "v1"
+[mmd.modsets]   # extra sets on top of the built-ins (e ECG, x CXR, v vitals, l labs, n note)
+ecg_vitals = ["e", "v"]
+ecg_labs = ["e", "l"]
+cxr_vitals = ["x", "v"]
+cxr_labs = ["x", "l"]
+vitals_labs = ["v", "l"]
+ecg_vitals_notes = ["e", "v", "n"]
+ecg_labs_notes = ["e", "l", "n"]
+cxr_vitals_notes = ["x", "v", "n"]
+cxr_labs_notes = ["x", "l", "n"]
