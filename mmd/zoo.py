@@ -1,23 +1,16 @@
-"""The zoo: one orchestration layer every model plugs into, from cohort to cross-model table.
+"""The zoo: one orchestration layer every model plugs into, from cohort to cross-model tables.
 
     zoo = Zoo(config.load(), specs=['cxr_ecg_notes=e,x,n'])
     zoo.compatibility()                                  which model can run which modality set, records / recipient
-    zoo.build_cohort('cxr_notes')                        define: frozen manifest (perturb.build_manifest)
-    zoo.perturb('gemma3-4b', 'cxr_notes')                run:    records -> adapter -> store (runner), GPU
-    zoo.analyse('gemma3-4b', 'cxr_notes')                analyse: probe -> effects -> charts (analysis.report)
-    zoo.table(['llava-med', 'gemma3-4b'], 'cxr_notes')   compare: information vs reliance per modality
-    zoo.collect()                                        stack every model x set's tables
+    zoo.build_cohort('cxr_notes')                        define:  frozen manifest (perturb.build_manifest)
+    zoo.perturb('gemma3-4b', 'cxr_notes')                run:     records -> adapter -> store (runner), GPU
+    zoo.discordance('gemma3-4b', 'cxr_notes')            analyse: one model (analysis.discordance), CPU
+    zoo.discordance_table(models, modsets)               compare: every model x set on one shared cohort per set
+                                                         -> results/zoo/discordance{,_model}; then `mmd fusion`
 
 A model is any registered Adapter (models.base): it declares the modalities it takes, and runs every modality set
-inside them. The cross-model table reduces each model to three numbers per modality m of the set:
-
-    info_share       (AUROC of "only m" − .5)+ / Σ (AUROC − .5)+      what m tells the model on its own
-    reliance_share   m's share of the summed |Δ risk| under the label-swap (counterfactual) perturbation
-    bias             reliance_share − info_share: > 0 the model leans on m beyond what m alone tells it
-
-For a two-modality set the note rows equal the notebooks' info_share_note / reliance_share_note.
-`stays` restricts everything to a subset (e.g. stays whose images are in the MIMIC-CXR official test split),
-recomputed from the per-stay tables; `exclude_exposed` drops models trained on MIMIC data.
+inside them. The analysis only reads the stored runs (analysis.discordance); analysis.fusion draws the cross-model
+figures from the stacked tables.
 """
 import os
 from typing import Dict, Iterable, Optional
@@ -27,20 +20,43 @@ import pandas as pd
 
 from . import fsio
 from . import runner
-from .analysis import effects as E
 from .cohort import Manifest
 from .models.base import SampleBuilder, all_models, get
 from .perturb import build_manifest, count_configs
 from .store import EmbeddingStore, repo_ref
 
-TABLES = ['summary_clean', 'auroc', 'auroc_by_draw', 'reference_shifts', 'reliance', 'pairwise_dominance',
-          'temporal', 'selftest', 'informativeness', 'discordance', 'discordance_model', 'discordance_aurocs']
+TABLES = ['discordance', 'discordance_model', 'discordance_aurocs']     # per model x set (`mmd bq link`)
 STAGED = 'MMD_STAGED'          # written last by `weights stage`: the weights folder is complete
+
+
+def _discordance_job(cfg, specs, model: str, modset: str, levels, kw: dict):
+    """One model's discordance in a fresh process (spawned: the gs:// clients are not fork-safe)."""
+    print(f'── {model} · {modset}', flush=True)
+    res = Zoo(cfg, specs).discordance(model, modset, levels, **kw)
+    return res.per_mod, res.per_model
+
+
+def _map_models(zoo, data: list, kw: dict, levels=None, workers: int = 1):
+    """(per_mod, per_model) of Zoo.discordance for each model's data, `workers` models at a time. In parallel each
+    model runs in a spawned process that rebuilds its ModelData; only the result tables come back."""
+    if workers <= 1 or len(data) == 1:
+        out = []
+        for d in data:
+            print(f'── {d.name} · {d.modset.name}')
+            res = zoo.discordance(d.name, data=d, **kw)
+            out.append((res.per_mod, res.per_model))
+        return out
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+    with ProcessPoolExecutor(min(workers, len(data)), mp_context=get_context('spawn')) as ex:
+        jobs = [ex.submit(_discordance_job, zoo.cfg, zoo.specs, d.name, d.modset.name, levels, kw) for d in data]
+        return [j.result() for j in jobs]
 
 
 class Zoo:
     def __init__(self, cfg, specs: Iterable[str] = ()):
         self.cfg = cfg
+        self.specs = tuple(specs)
         self.sets = cfg.modset_registry(specs)
         self._manifests = {}
 
@@ -263,30 +279,7 @@ class Zoo:
         Zoo(dst_cfg, ()).rebuild_index(model)
         return files
 
-    # ── analyse ──────────────────────────────────────────────────────────────
-    def analyse(self, model: str, modset=None, strategies=None, charts=True, selftest=True):
-        from .analysis.report import analyse_model
-        A, ms = self.check(model, modset)
-        man = self.manifest(ms.name)
-        run_dir = self.cfg.emb_dir(model)
-        store = EmbeddingStore.for_model(run_dir, A.keymap)
-        h = store.cohort_hash(ms.name)
-        if h not in (None, man.hash):
-            raise ValueError(f'{model} was run on cohort {h}, the {ms.name} manifest is {man.hash}')
-        configs = man.analysis_configs()
-        run = store.load(keys=[s.key for s in A.readouts], records=set(configs.record),
-                         chunks=store.chunks_for(store.load_index(), configs.record))
-        out, figs = self.cfg.results_dir(model, ms.name), self.cfg.fig_dir(model, ms.name)
-        fsio.write_json(dict(**A.info(), modset=ms.name, mods=list(ms.mods), note_blind=list(A.note_blind),
-                             cohort_hash=man.hash, run_ref=repo_ref()), f'{out}/model.json')
-        extra = A.extra_readouts(self.cfg, man, store, run_dir)
-        rep = analyse_model(A, man, run, self.cfg, out, figs, extra=extra, strategies=strategies, charts=charts,
-                            selftest=selftest)
-        print(rep.clean[['level_id', 'readout', 'clf', 'family', 'slot', 'n', 'delta_died', 'delta_survived', 'gap']]
-              .round(4).to_string(index=False))
-        return rep
-
-    # ── discordance (analysis.discordance): reads the stored runs, never writes them ──
+    # ── analyse: discordance (analysis.discordance), reads the stored runs, never writes them ──
     def discordance_data(self, model: str, modset=None, levels=None):
         """One model's stored data for one modality set (analysis.discordance.ModelData), after checking that the
         model was run on this manifest."""
@@ -298,7 +291,7 @@ class Zoo:
         if h not in (None, man.hash):
             raise ValueError(f'{model} was run on cohort {h}, the {ms.name} manifest is {man.hash}')
         return DC.ModelData(model, A, ms, man, store, DC.arm_configs(man.analysis_configs(), ms.mods,
-                                                                     list(levels or man.levels)))
+                                                                     list(levels or man.levels)), cfg=self.cfg)
 
     def _discordance_models(self, modset: str, models=None, levels=None) -> list:
         """ModelData of every model that can run the set and has stored records (`models`: only these)."""
@@ -310,7 +303,8 @@ class Zoo:
     def discordance_cohort(self, modset: str, models=None, levels=None, save=True, data=None) -> Dict[str, set]:
         """The ONE cohort every model of a modality set is analysed on: per level, the stays that have every arm,
         draw and donor input stored for EVERY model (`models`, default: each model that can run the set and has
-        stored records; `data`: their ModelData, if already built). Saved to results/zoo/discordance_cohort_<set>."""
+        stored records; `data`: their ModelData, if already built); a model run on some levels only constrains
+        those levels (DC.shared_cohort). Saved to results/zoo/discordance_cohort_<set>."""
         from .analysis import discordance as DC
         data = data if data is not None else self._discordance_models(modset, models, levels)
         cohort = DC.shared_cohort(data)
@@ -324,23 +318,26 @@ class Zoo:
         return cohort
 
     def discordance(self, model: str, modset=None, levels=None, readouts=None, stays: Dict[str, set] = None,
-                    save=True, data=None):
-        """Necessity, discordance sensitivity and modality bias against a late-fusion benchmark of the model's own
-        single-modality evidence (analysis.discordance.analyse), on the stored records only (CPU). `readouts`:
-        names or keys to keep (default: all); `stays`: level -> the stays to use (discordance_cohort). Writes
-        discordance, discordance_model, discordance_aurocs and discordance_scores to the model's results folder."""
+                    save=True, data=None, benchmarks=None, classifiers=None):
+        """Necessity, discordance sensitivity and modality bias against each late-fusion benchmark
+        (analysis.discordance.analyse), on the stored records only (CPU). `readouts`: names or keys to keep
+        (default: all); `stays`: level -> the stays to use (discordance_cohort); `benchmarks`: names (default: all,
+        DC.BENCHMARKS); `classifiers`: names (default: all). Writes discordance, discordance_model,
+        discordance_aurocs and discordance_scores to the model's results folder."""
         from .analysis import discordance as DC
         data = data if data is not None else self.discordance_data(model, modset, levels)
-        res = DC.analyse(data, stays, readouts, self.cfg.pca_dim)
+        res = DC.analyse(data, stays, readouts, self.cfg.pca_dim, benchmarks or DC.BENCHMARKS, classifiers)
         if save and res:
             res.save(self.cfg.results_dir(data.name, data.modset.name))
         return res
 
-    def discordance_table(self, models=None, modsets=None, compute=True, levels=None, readouts=None, save=True):
+    def discordance_table(self, models=None, modsets=None, compute=True, levels=None, readouts=None, save=True,
+                          benchmarks=None, classifiers=None, workers: int = 1):
         """Every model x set's discordance tables stacked (computed first when `compute`), across modality sets so
         modalities can be compared -> results/zoo/discordance{,_model}. Within a set every model is analysed on the
-        same cohort (discordance_cohort), each model's store read once. save=False writes nothing at all (a dry
-        run: inspect the returned Result's per_mod and per_model)."""
+        same cohort (discordance_cohort), each model's store read once; `workers` > 1 analyses that many models at
+        once, in spawned processes (cap each one's BLAS threads, e.g. OMP_NUM_THREADS=4). save=False writes nothing
+        at all (a dry run: inspect the returned Result's per_mod and per_model)."""
         from .analysis import discordance as DC
         per_mod, per_model = [], []
         for ms in self.sets:
@@ -352,11 +349,10 @@ class Zoo:
                     continue
                 print(f'══ {ms.name}: {[d.name for d in data]}')
                 cohort = self.discordance_cohort(ms.name, save=save, data=data)
-                for d in data:
-                    print(f'── {d.name} · {ms.name}')
-                    res = self.discordance(d.name, readouts=readouts, stays=cohort, save=save, data=d)
-                    per_mod.append(res.per_mod)
-                    per_model.append(res.per_model)
+                kw = dict(readouts=readouts, stays=cohort, save=save, benchmarks=benchmarks, classifiers=classifiers)
+                for pm, pf in _map_models(self, data, kw, levels, workers):
+                    per_mod.append(pm)
+                    per_model.append(pf)
                 continue
             for name, A in self.models().items():
                 out = self.cfg.results_dir(name, ms.name)
@@ -370,17 +366,6 @@ class Zoo:
         if save and tabs:
             tabs.save(self.cfg.zoo_dir())
         return tabs
-
-    def analyse_all(self, models=None, modsets=None, **kw):
-        """Analyse every (model, set) pair that fits and has stored records."""
-        for name, A in self.models().items():
-            if models and name not in models:
-                continue
-            for ms in self.sets.compatible(A.modalities):
-                if (modsets and ms.name not in modsets) or not fsio.exists(f'{self.cfg.cohort_dir(ms.name)}/manifest.json'):
-                    continue
-                print(f'── {name} · {ms.name}')
-                self.analyse(name, ms.name, **kw)
 
     def status(self, modset: str) -> pd.DataFrame:
         """Records needed vs stored, per model run folder and family."""
@@ -399,101 +384,3 @@ class Zoo:
                 rows.append(dict(model=name, family=fam, records=g.record.nunique(),
                                  stored=len(set(g.record) & have)))
         return pd.DataFrame(rows)
-
-    def compare_notebook(self, model: str, notebook_dir: str, modset=None) -> pd.DataFrame:
-        """Check this model's analyse tables against the notebook's swap4_* CSVs in notebook_dir; the comparison is
-        also saved as notebook_comparison.csv next to the results."""
-        from .analysis.compare import compare_notebook
-        _, ms = self.check(model, modset)
-        out_dir = self.cfg.results_dir(model, ms.name)
-        tab = compare_notebook(out_dir, notebook_dir, ms)
-        if len(tab):
-            fsio.write_csv(tab, f'{out_dir}/notebook_comparison.csv')
-        return tab
-
-    # ── compare ──────────────────────────────────────────────────────────────
-    def load_results(self, model: str, modset: str):
-        d = self.cfg.results_dir(model, modset)
-        return (fsio.read_json(f'{d}/model.json'), fsio.read_parquet(f'{d}/informativeness_per_stay.parquet'),
-                fsio.read_parquet(f'{d}/scores.parquet'))
-
-    def model_table(self, model: str, modset: str, stays=None) -> pd.DataFrame:
-        meta, info_per, scores = self.load_results(model, modset)
-        ms = self.sets[modset]
-        if stays is not None:
-            info_per = info_per[info_per.stay_id.isin(stays)]
-            scores = scores[scores.stay_id.isin(stays)]
-        shares = E.information_shares(E.arm_auroc(info_per), ms.mods)
-        ctx = E.AnalysisContext(model_name=meta['model'], modset=ms, cohorts={},
-                                configs=pd.DataFrame(columns=['slot', 'family']),
-                                note_blind=set(meta.get('note_blind', [])))
-        rel, _ = E.reliance(ctx, scores)
-        if shares.empty:
-            return shares
-        on = ['level_id', 'readout', 'clf', 'mod']
-        if len(rel):
-            cf = rel[(rel.family == 'counterfactual') & (rel.measure == '|risk change|')]
-            ls = rel[(rel.family == E.LABEL_SPECIFIC) & (rel.measure == 'outcome pull')]
-            shares = shares.merge(cf[on + ['share', 'share_lo', 'share_hi', 'n_paired']].rename(columns=dict(
-                share='reliance_share', share_lo='reliance_lo', share_hi='reliance_hi')), on=on, how='left')
-            shares = shares.merge(ls[on + ['mean']].rename(columns={'mean': 'label_specific_pull'}), on=on, how='left')
-            shares['bias'] = shares.reliance_share - shares.info_share
-        info = {k: meta.get(k) for k in ('model', 'fusion', 'domain', 'params', 'mimic_exposure')}
-        return shares.assign(**info, modset=ms.name, mods='+'.join(ms.mods))
-
-    def table(self, models: Iterable[str] = None, modset: str = 'cxr_notes', split_file=None,
-              exclude_exposed=False, save=True) -> pd.DataFrame:
-        """The cross-model table for one modality set (default: every model that can run it and has results)."""
-        ms = self.sets[modset]
-        models = list(models or [n for n, A in self.models().items() if ms.fits(A.modalities)])
-        models = [m for m in models if fsio.exists(f'{self.cfg.results_dir(m, ms.name)}/model.json')]
-        out = []
-        for m in models:
-            meta = fsio.read_json(f'{self.cfg.results_dir(m, ms.name)}/model.json')
-            if exclude_exposed and meta.get('mimic_exposure', 'none') != 'none':
-                continue
-            out.append(self.model_table(m, ms.name).assign(subset='all'))
-            if split_file:
-                stays = self.held_out_stays(ms.name, split_file)
-                out.append(self.model_table(m, ms.name, stays).assign(subset='official split'))
-        tab = pd.concat(out, ignore_index=True) if out else pd.DataFrame()
-        if save and len(tab):
-            fsio.write_csv(tab, f'{self.cfg.zoo_dir()}/{ms.name}.csv')
-            fsio.write_parquet(tab, f'{self.cfg.zoo_dir()}/{ms.name}.parquet')
-        return tab
-
-    def held_out_stays(self, modset: str, split_file: str) -> set:
-        """Stays whose baseline CXR is outside the MIMIC-CXR train split (for models trained on MIMIC-CXR)."""
-        man = self.manifest(modset)
-        if 'x' not in man.mods:
-            raise ValueError(f'--split-file needs a set with a CXR image; {modset} has {man.mods}')
-        split = fsio.read_csv(split_file)
-        held = set(split.dicom_id[split.split != 'train'])
-        stays = {s for c in man.cohorts.values() for s, d in zip(c.table.stay_id, c.table.x_first) if d in held}
-        print(f'{len(stays):,} stays have a baseline film outside the MIMIC-CXR train split')
-        return stays
-
-    def collect(self) -> dict:
-        """Stack every model x set's tables into one long table per kind -> results/<version>/all/<kind>."""
-        base = self.cfg._v('results')
-        runs = [p.rstrip('/').split('/')[-3:-1] for p in fsio.glob(f'{base}/*/*/model.json')]
-        out = {}
-        for kind in TABLES:
-            frames = []
-            for model, modset in runs:
-                f = f'{base}/{model}/{modset}/{kind}.parquet'
-                if fsio.exists(f):
-                    mods = '+'.join(fsio.read_json(f'{base}/{model}/{modset}/model.json').get('mods', []))
-                    frames.append(fsio.read_parquet(f).assign(model=model, modset=modset, mods=mods))
-            if frames:
-                out[kind] = t = pd.concat(frames, ignore_index=True)
-                fsio.write_csv(t, f'{base}/all/{kind}.csv')
-                fsio.write_parquet(t, f'{base}/all/{kind}.parquet')
-                print(f'{kind:20} {len(t):>8,} rows  {t.groupby(["model", "modset"]).ngroups} model x set')
-        zoo = [fsio.read_parquet(p) for p in fsio.glob(f'{self.cfg.zoo_dir()}/*.parquet')]
-        if zoo:
-            out['zoo'] = t = pd.concat(zoo, ignore_index=True)
-            fsio.write_csv(t, f'{base}/all/zoo.csv')
-            fsio.write_parquet(t, f'{base}/all/zoo.parquet')
-            print(f'{"zoo":20} {len(t):>8,} rows')
-        return out

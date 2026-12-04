@@ -11,11 +11,12 @@ mmd/config.py); --cohort overrides the cohort version, --define adds modality se
                 [--strategies within_patient,matched_label_swap] [--max-order 1] [--shard 0/2]
     mmd smoke-synthetic --model gemma3-4b [--batch 4]        (made-up inputs: check a model runs, no data needed)
     mmd upload --model gemma3-4b --to gs://<bucket> [--dry-run] [--merge]   (a run generated under a local root)
-    mmd analyse --model gemma3-4b [--modset cxr_notes]
-    mmd compare-notebook --model llava-med --notebook-dir gs://<bucket>/v1/emb/llava-med/imported/swap4
-    mmd zoo --modset cxr_notes [--models llava-med,gemma3-4b] [--exclude-exposed] [--split-file <csv>]
     mmd discordance [--models gemma3-4b,llava-med] [--modsets cxr_notes,ecg_notes] [--levels L1] [--readouts answer]
-    mmd collect
+                    [--benchmarks own,prefusion] [--classifiers 'Logistic regression']
+    mmd encoders stage --modsets cxr_notes,ecg_notes [--names medsiglip,hubert-ecg]
+    mmd fusion                 (fusion level and excess discordance across the zoo, from the discordance tables)
+    mmd swap [--readouts ...] [--note-from <model>] [--standalone]   (late fusion with swapped encoders vs early)
+    MMD_RESULTS_RUN=<name> mmd ...   results under results/runs/<name>/, leaving the results folders untouched
     mmd status --modset cxr_notes
     mmd bq link --modset cxr_notes
 
@@ -30,14 +31,15 @@ from . import config as config_mod
 from . import fsio
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
-setup_app, data_app, cohort_app, index_app, weights_app, bq_app = (
-    typer.Typer(no_args_is_help=True) for _ in range(6))
+setup_app, data_app, cohort_app, index_app, weights_app, encoders_app, bq_app = (
+    typer.Typer(no_args_is_help=True) for _ in range(7))
 for name, sub, text in (
         ('setup', setup_app, 'check settings and access; install LLaVA-Med code'),
         ('data', data_app, 'step 1: snapshot the phase0 BigQuery tables'),
         ('cohort', cohort_app, 'step 1: build the frozen cohort manifest of a modality set'),
         ('index', index_app, "step 2: register a notebook run's embeddings with a model"),
         ('weights', weights_app, 'step 2: stage pinned model weights'),
+        ('encoders', encoders_app, 'step 3: stage standalone encoders (analysis.encoders) for the encoder benchmarks'),
         ('bq', bq_app, 'step 4: BigQuery external tables over the results')):
     app.add_typer(sub, name=name, help=text)
 
@@ -184,7 +186,7 @@ def weights_stage(model: str = typer.Option(...), cohort: Optional[str] = Cohort
     print('weights at', _zoo(cohort).stage_weights(model, local))
 
 
-# ── run, analyse, compare ────────────────────────────────────────────────────
+# ── run ──────────────────────────────────────────────────────────────────────
 @app.command()
 def perturb(model: str = typer.Option(...), modset: Optional[str] = ModelModsetOpt,
             cohort: Optional[str] = CohortOpt, define: List[str] = DefineOpt,
@@ -229,73 +231,144 @@ def upload(model: str = typer.Option(...),
 
 
 @app.command()
-def analyse(model: str = typer.Option(...), modset: Optional[str] = ModelModsetOpt,
-            cohort: Optional[str] = CohortOpt, define: List[str] = DefineOpt,
-            strategies: Optional[str] = StrategiesOpt, charts: bool = True, selftest: bool = True):
-    """Probe, effect tables and charts for one model -> {root}/results|figures/<version>/<model>/<set>/."""
-    _run(_zoo(cohort, define).analyse, model, modset, _list(strategies), charts, selftest)
-
-
-@app.command('compare-notebook')
-def compare_notebook(model: str = typer.Option(...),
-                     notebook_dir: str = typer.Option(..., help="the notebook run folder holding its swap4_*.csv "
-                                                                "tables, e.g. gs://<bucket>/v1/emb/opentslm-sp/imported/notebook"),
-                     modset: Optional[str] = ModelModsetOpt, cohort: Optional[str] = CohortOpt,
-                     define: List[str] = DefineOpt):
-    """Check `mmd analyse` reproduces the notebook: matched rows and max |difference| per column, per table."""
-    _run(_zoo(cohort, define).compare_notebook, model, notebook_dir, modset)
-
-
-@app.command()
-def zoo(modset: str = ModsetOpt, models: str = typer.Option('', help='comma list (default: every model that can '
-                                                                     'run the set and has results)'),
-        cohort: Optional[str] = CohortOpt, define: List[str] = DefineOpt, exclude_exposed: bool = False,
-        split_file: Optional[str] = typer.Option(None, help='mimic-cxr-2.0.0-split.csv(.gz): also report every '
-                                                            'model on stays whose baseline film is not in train')):
-    """Information vs reliance per modality across models -> {root}/results/<version>/zoo/<set>."""
-    tab = _run(_zoo(cohort, define).table, _list(models), modset, split_file, exclude_exposed)
-    cols = ['model', 'mimic_exposure', 'subset', 'level_id', 'readout', 'clf', 'mod', 'auroc_only', 'info_share',
-            'reliance_share', 'bias']
-    print(tab[[c for c in cols if c in tab]].round(3).to_string(index=False) if len(tab) else 'no results yet')
-
-
-@app.command()
 def discordance(models: str = typer.Option('', help='comma list (default: every model with stored records)'),
                 modsets: str = typer.Option('', help='comma list (default: every set each model can run)'),
                 levels: str = typer.Option('', help='comma list of tiers (default: all)'),
                 readouts: str = typer.Option('', help="comma list of readout names or keys, 'answer' for the "
                                                       "model's own answer (default: all)"),
+                benchmarks: str = typer.Option('', help="comma list: own (late fusion of the model's single-"
+                                                        "modality states), prefusion (signal encoder + note) "
+                                                        "(default: all)"),
+                classifiers: str = typer.Option('', help="comma list, e.g. 'Logistic regression' (default: all)"),
+                workers: int = typer.Option(1, help='models analysed at once (one process each); cap BLAS threads, '
+                                                   'e.g. OMP_NUM_THREADS=4'),
+                compute: bool = typer.Option(True, '--compute/--stack',
+                                             help='--stack: compute nothing, stack the saved per-model tables into '
+                                                  'results/zoo/discordance{,_model} (after scoring sets separately)'),
                 save: bool = typer.Option(True, help='--no-save: compute and print only, write nothing'),
                 cohort: Optional[str] = CohortOpt, define: List[str] = DefineOpt):
-    """Necessity, discordance sensitivity and modality bias per model and modality against a late-fusion benchmark of
-    the model's own single-modality evidence, for its answer and every readout x classifier, on the stored records
-    (CPU) -> results/<model>/<set>/discordance* and results/zoo/discordance{,_model}."""
+    """Necessity, discordance sensitivity and modality bias per model and modality against each late-fusion
+    benchmark, for its answer and every readout x classifier, on the stored records (CPU)
+    -> results/<model>/<set>/discordance* and results/zoo/discordance{,_model}."""
     tabs = _run(_zoo(cohort, define).discordance_table, _list(models), _list(modsets), levels=_list(levels),
-                readouts=_list(readouts), save=save)
+                readouts=_list(readouts), save=save, benchmarks=_list(benchmarks), classifiers=_list(classifiers),
+                workers=workers, compute=compute)
     pm = tabs.per_model
     if not len(pm):
         print('no stored records')
         return
-    cols = ['model', 'modset', 'level_id', 'readout', 'clf', 'n', 'auroc_reference', 'demographic_auroc',
+    cols = ['model', 'modset', 'level_id', 'readout', 'clf', 'benchmark', 'n', 'auroc_reference', 'demographic_auroc',
             'capture', 'benchmark_auroc_reference', 'benchmark_valid', 'total_modality_bias', 'dominant_modality',
             'max_substitution_effect']
     print('\nper model (one row per readout x classifier and tier):')
     print(pm[[c for c in cols if c in pm]].round(3).to_string(index=False))
     mod = tabs.per_mod
-    cols = ['model', 'level_id', 'readout', 'clf', 'mod', 'necessity', 'expected_necessity',
+    cols = ['model', 'level_id', 'readout', 'clf', 'benchmark', 'mod', 'necessity', 'expected_necessity',
             'discordance_sensitivity', 'expected_discordance_sensitivity', 'excess_discordance_sensitivity',
             'substitution_effect', 'modality_bias_score', 'benchmark_valid']
     print('\nper modality (expected_* = the late-fusion benchmark; excess = model - expected):')
     print(mod[[c for c in cols if c in mod]].round(3).to_string(index=False))
 
 
-@app.command()
-def collect(cohort: Optional[str] = CohortOpt):
-    """Stack every model x set's tables into one long table per kind -> {root}/results/<version>/all/.
+@encoders_app.command('stage')
+def encoders_stage(modsets: str = typer.Option('cxr_notes,ecg_notes', help='comma list of modality sets'),
+                   names: str = typer.Option('', help='comma list of encoders (default: every one whose modality '
+                                                      'the set holds; analysis.encoders.ENCODERS)'),
+                   cohort: Optional[str] = CohortOpt, define: List[str] = DefineOpt):
+    """Read each standalone encoder's source once and keep the vectors of every signal the set's manifest holds (the
+    stays and their donors) -> {emb}/encoders/staged/<set>/<name>.npz, for `mmd discordance --benchmarks
+    encoder:<name>`."""
+    from .analysis import encoders as EN
+    zoo = _zoo(cohort, define)
+    for ms in _list(modsets):
+        mods = zoo.sets[ms].mods
+        for name in _list(names) or [n for n, e in EN.ENCODERS.items() if e.mod in mods]:
+            if EN.get(name).mod in mods:
+                _run(EN.stage, zoo.cfg, zoo.manifest(ms), name)
 
-    Each row gains `modset` and `mods`, so one filter answers e.g. "label swap of the note, XGBoost, L1, every
-    model"."""
-    _zoo(cohort).collect()
+
+@app.command()
+def fusion(cohort: Optional[str] = CohortOpt):
+    """Which fusion level works and how each model handles conflicting modalities, across the zoo, from the
+    discordance tables (run `mmd discordance` first) -> results/zoo/fusion_*.{csv,png}."""
+    from .analysis import fusion as F
+    zoo_dir = _cfg(cohort).zoo_dir()
+    per_mod, per_model = (fsio.read_parquet(f'{zoo_dir}/{k}.parquet') for k in ('discordance', 'discordance_model'))
+    tabs = F.report(per_mod, per_model, zoo_dir)
+    print('\nmedian AUROC per fusion level:')
+    print(tabs['levels'].groupby(['pair', 'level_id'])[list(F.level_colours(tabs['levels'].columns))].median()
+          .round(3).to_string())
+    print('\nleast-squares fits (early fusion ~ late fusion; dAUROC ~ discordance measure):')
+    print(tabs['stats'][['fit', 'pair', 'level', 'n', 'slope', 'intercept', 'mean_gap', 'r2', 'rho', 'p']].round(3)
+          .to_string(index=False))
+
+
+StateOpt = typer.Option('answer', help="what the early fusion is read from: 'answer' (answer mean state; the main "
+                                        "analysis), 'prompt' (prompt mean / last state; sensitivity) or 'output' (the "
+                                        "model's own yes / no answer, no probe)")
+
+
+def _state_out(cfg, out, state):
+    return out or f'{cfg.zoo_dir()}/{state}'
+
+
+@app.command()
+def swap(modsets: str = typer.Option('cxr_notes,ecg_notes', help='comma list of modality sets'),
+         state: str = StateOpt,
+         readouts: str = typer.Option('', help="comma list of early-fusion readouts to keep instead of the state's"),
+         note_from: Optional[str] = typer.Option(None, help="one model's note score for every model (default: "
+                                                           "each model's own)"),
+         standalone: bool = typer.Option(False, help='also swap in standalone encoders not trained on MIMIC'),
+         boot: int = typer.Option(300, help='bootstrap resamples of the stays'),
+         level: str = typer.Option('L3', help='tier of Figures 1 and 1b'),
+         out: Optional[str] = typer.Option(None, help='output folder (default: results/zoo/<state> of the results run)'),
+         cohort: Optional[str] = CohortOpt):
+    """Figures 1 and 1b: late fusion with each model's own and every swapped signal encoder against the model's
+    early fusion, from the saved discordance scores (run `mmd discordance` first)
+    -> results/zoo/<state>/swap_*.{csv,parquet}, swap_levels.png, fig1_early_vs_late.png, fig1b_encoder_swap.png."""
+    from .analysis import swap as SW
+    cfg = _cfg(cohort)
+    t = SW.report(cfg, _list(modsets), _state_out(cfg, out, state), note_from, standalone, _list(readouts), boot, level,
+                  state)
+    if len(t):
+        print(SW.summary(t).round(3).to_string(index=False))
+
+
+@app.command('note-weight')
+def note_weight(modsets: str = typer.Option('ecg_notes,cxr_notes', help='comma list of modality sets'),
+                state: str = StateOpt, level: str = typer.Option('L3', help='tier'),
+                boot: int = typer.Option(300, help='bootstrap resamples of the stays'),
+                redraw: bool = typer.Option(False, help='only redraw the figure from the saved modality_bias.csv'),
+                out: Optional[str] = typer.Option(None, help='output folder (default: results/zoo/<state>)'),
+                cohort: Optional[str] = CohortOpt):
+    """Figure 2: each model's modality bias, its excess discordance sensitivity on one scale (-1 only the ECG / X-ray,
+    0 balanced late fusion, +1 only the note) from the note swap and the ECG / X-ray swap, from the saved discordance
+    scores -> results/zoo/<state>/modality_bias.csv, fig2_modality_bias.png."""
+    from .analysis import noteweight as NW
+    cfg = _cfg(cohort)
+    folder = _state_out(cfg, out, state)
+    if redraw:
+        print('saved', NW.redraw(folder, state, level))
+        return
+    t = NW.report(cfg, _list(modsets), folder, state, level=level, n_boot=boot)
+    print(t[['label', 'auroc', 'ds_note', 'ds_lf_note', 'ds_only_note', 'lean_note', 'lean_note_lo', 'lean_note_hi', 'lean_signal']].round(3).to_string(index=False))
+
+
+@app.command()
+def audit(modsets: str = typer.Option('cxr_notes,ecg_notes', help='comma list of modality sets'),
+          state: str = StateOpt,
+          compute: bool = typer.Option(True, help='compute the nested audit scores not yet cached (reads the '
+                                                  'vectors: run it on a VM in the bucket\'s region)'),
+          models: str = typer.Option('', help='comma list (default: the paper models of each set)'),
+          boot: int = typer.Option(1000, help='bootstrap resamples of the held-out stays'),
+          out: Optional[str] = typer.Option(None, help='output folder (default: results/zoo/<state>)'),
+          cohort: Optional[str] = CohortOpt):
+    """Figure 3: discordance sensitivity to a misleading note on training folds only (nested, cached in
+    results/zoo/audit_cache/<state>) against held-out AUROC on all patients and on those whose note / signal is
+    misleading -> results/zoo/<state>/audit.csv, audit_folds.csv, fig3_audit.png."""
+    from .analysis import audit as AU
+    zoo = _zoo(cohort, [])
+    AU.report(zoo.cfg, zoo, _list(modsets), _state_out(zoo.cfg, out, state), state, compute, _list(models) or None, boot)
 
 
 @app.command()

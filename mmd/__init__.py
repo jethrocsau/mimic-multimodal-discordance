@@ -13,8 +13,10 @@ The package runs in four steps; `zoo.Zoo` drives all of them for every model, an
     2. run       models/      one Adapter per model: Sample -> readouts (P(Yes), hidden states)
                  runner.py    the manifest's missing records -> adapter -> store (GPU)
                  store.py     EmbeddingStore: readouts by record id, its index, run log
-    3. analyse   analysis/    probe -> effect tables -> charts, per model and modality set (CPU)
-    4. compare   zoo.py       information vs reliance per modality, across models; orchestrates 1-3
+    3. analyse   analysis/    discordance.py: per model and modality set, the model against a late-fusion
+                              benchmark (necessity, discordance sensitivity, excess); probe.py holds the probes (CPU)
+    4. compare   analysis/    fusion.py: fusion level and excess discordance across models; swap.py: late fusion
+                              with swapped encoders against each model's early fusion; zoo.py orchestrates 1-4
 
     shared       config.py (settings, paths under `root`), fsio.py (local / gs:// IO), prompts.py (question text)
 

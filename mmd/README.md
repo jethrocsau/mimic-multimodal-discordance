@@ -25,12 +25,11 @@ Contents: [1 How it fits together](#1-how-it-fits-together) · [2 Concepts](#2-c
  1. DEFINE                    2. RUN (GPU)                 3. ANALYSE (CPU)            4. COMPARE
  what is studied              each input through a model   per model, per set           across models
 
- modsets.py  modality set     runner.py                    analysis/probe.py            zoo.py
- data.py     slot tables  ─►  models/  (adapters)      ─►  analysis/effects.py      ─►  information vs
- cohort.py   recipients,      store.py (embeddings)        analysis/charts.py           reliance, per
-             folds, donors                                 analysis/report.py           modality;
- perturb.py  strategies ──► frozen manifest                analysis/discordance.py      discordance vs a
-                                                                                        late-fusion benchmark
+ modsets.py  modality set     runner.py                    analysis/discordance.py      analysis/fusion.py
+ data.py     slot tables  ─►  models/  (adapters)      ─►  analysis/encoders.py     ─►  fusion level and
+ cohort.py   recipients,      store.py (embeddings)        analysis/probe.py            excess discordance
+             folds, donors                                 (model vs late-fusion        across models
+ perturb.py  strategies ──► frozen manifest                benchmark, per modality)
 
  zoo.Zoo runs every step for every model ·  cli.py exposes each step as an `mmd` command
  shared: config.py (settings, paths) · fsio.py (local / gs:// IO) · records.py (record ids) · prompts.py
@@ -50,11 +49,15 @@ Contents: [1 How it fits together](#1-how-it-fits-together) · [2 Concepts](#2-c
 | run | `models/` | one `Adapter` per model (contract in `models/base.py`): a `Sample` in, readouts out |
 | run | `runner.py` | the manifest's missing records → adapter → store; plan, smoke test, cohort-mean injection |
 | run | `store.py` | `EmbeddingStore`: one folder per model of readouts keyed by record id, with its index and run log |
-| analyse | `analysis/probe.py` | `Embeddings` and `Probe`: fit on the reference embeddings per fold, score every perturbation |
-| analyse | `analysis/effects.py` | every effect table: Δ risk, AUROC, within-patient effects, reliance and information shares |
-| analyse | `analysis/charts.py`, `report.py` | the figures; `analyse_model` runs probe → effects → charts and writes the tables |
-| analyse | `analysis/discordance.py` | the discordance analysis: `ModelData` (one model's stored data, read only), the model and late-fusion benchmark tracks, the metrics, `Result` |
-| compare | `zoo.py` | `Zoo`: the orchestration layer every model plugs into, and the cross-model table |
+| analyse | `analysis/probe.py` | `Embeddings` (record ids → feature matrix) and `Probe` (scaler → PCA → classifier); the adapters' lookup readouts use it too |
+| analyse | `analysis/discordance.py` | the discordance analysis: `ModelData` (one model's stored data, read only), the model track and the late-fusion benchmarks (`own`, `prefusion`), the metrics, `Result` |
+| compare | `analysis/fusion.py` | fusion level and excess discordance across the zoo, from the discordance tables (`mmd fusion`) |
+| compare | `analysis/common.py` | what the paper figures share: the state each reads (`answer` main, `prompt` sensitivity), the models in figure order, the saved per-stay scores, DS and excess |
+| compare | `analysis/swap.py` | Figures 1 and 1b: late fusion with each model's own and every swapped signal encoder against its early fusion, from the saved per-stay scores (`mmd swap`) |
+| compare | `analysis/noteweight.py` | Figure 2: modality bias, excess DS on one scale (−1 only the signal, 0 balanced late fusion, +1 only the note) from the note and the signal swap (`mmd note-weight`) |
+| compare | `analysis/audit.py` | Figure 3: discordance sensitivity to a misleading note from training folds only (nested cross-fitting) against held-out AUROC on all patients and on those whose note / signal is misleading (`mmd audit`) |
+| analyse | `analysis/encoders.py` | standalone single-modality encoders (`{emb}/encoders/`), staged per set, as `encoder:<name>` benchmarks |
+| — | `zoo.py` | `Zoo`: the orchestration layer every model plugs into (cohort, perturb, discordance across models) |
 | — | `cli.py` | the `mmd` commands, each a thin call into `Zoo` |
 | — | `config.py`, `fsio.py`, `prompts.py` | settings and paths, local / `gs://` file access, the shared question wording |
 
@@ -62,8 +65,8 @@ Contents: [1 How it fits together](#1-how-it-fits-together) · [2 Concepts](#2-c
 1. **The record id.** `12345|e:first|x:d9876:first|n:first` means stay 12345 with its own baseline ECG and note, but
    the CXR of donor stay 9876. That one string is the manifest row, the store key, the resume check and the probe's
    lookup.
-2. **The manifest hash.** Each modality set has one frozen manifest. `perturb` records its hash and `analyse` checks
-   it, so every model is run and analysed on exactly the same inputs.
+2. **The manifest hash.** Each modality set has one frozen manifest. `perturb` records its hash and `discordance`
+   checks it, so every model is run and analysed on exactly the same inputs.
 3. **The adapter contract.** Analysis never sees a model, only named arrays (`yes_probability`,
    `answer_mean_state`, …). Adding a model means writing one adapter.
 
@@ -156,15 +159,6 @@ All are final-layer hidden states unless noted:
 | `answer_text` | the decoded answer |
 | `encoder_mean`, `projector_mean` | the signal's vector before fusion: the vision-encoder output, and the projector output fed to the language model |
 
-### The result, per model and modality m of the set
-- **information share:** (AUROC of "only m" − 0.5)⁺ over the sum across modalities. What m tells the model on its own.
-- **reliance share:** m's share of the summed |Δ risk| when m alone gets the label swap. How much the model leans on m.
-- **bias = reliance − information.** Above 0, the model relies on m more than m alone justifies.
-
-Each vector readout is reduced with PCA (fitted on the training folds) before the probe; `yes_probability` is also
-read raw, with no probe, as the model's own risk score. For every pair of modalities a, b,
-`pairwise_dominance` reports (b − a) / (|a| + |b|) per measure, in [−1, 1]: +1 only b matters, −1 only a.
-
 ### Discordance against a late-fusion benchmark
 `mmd discordance` (`analysis/discordance.py`) scores four inputs per modality m, all on the same stays:
 
@@ -188,11 +182,34 @@ above chance:
 | **excess discordance sensitivity** | discordance sensitivity − expected discordance sensitivity | **> 0: m misleads the model more than its own evidence from m justifies; < 0: the model discounts m** |
 | modality bias score, total modality bias | conflict share − expected conflict share; ½ Σ \|score\| | where across modalities the excess sits; one number per model |
 
-**The late-fusion benchmark.** Even an unbiased model loses more when a modality conflicts than when it is absent,
-so discordance sensitivity alone has no natural zero. For each modality, a Platt-calibrated probe fitted on the
-model's own "only m" inputs gives log-odds; the benchmark's score is their average. The same arms go through it (in a
+**The late-fusion benchmarks.** Even an unbiased model loses more when a modality conflicts than when it is absent,
+so discordance sensitivity alone has no natural zero. For each modality, a probe fitted on that modality's
+single-input evidence gives log-odds; the benchmark's score is their average. The same arms go through it (in a
 donor arm the donor's single-modality log-odds replace the stay's), and the excess is the model's value minus the
-benchmark's.
+benchmark's. Two benchmarks, both in every table (column `benchmark`):
+
+| benchmark | the signal's evidence | the note's evidence |
+|---|---|---|
+| `own` (late fusion, LLM) | the readout itself on the signal-only input | the readout itself on the note-only input |
+| `prefusion` (late fusion, encoder + note) | the signal encoder's output, before the LLM (`ENCODER_READOUT`) | the prompt state on the note-only input |
+
+`prefusion` is the same for every readout of a model, so the answer, the answer state and the prompt state are all
+measured against the evidence available before fusion.
+
+**Standalone encoders** (`analysis/encoders.py`): `encoder:<name>` is `prefusion` with the signal read by an encoder
+outside the zoo, from the embeddings in `{emb}/encoders/` (CXR: `medsiglip`, `chexfound`, `evax`, `xrv-resnet`,
+`xrv-densenet`, `chexagent`, `elixir`; ECG: `hubert-ecg`). Same cohort, arms, donors, probe and note evidence; only
+the signal's representation changes, so it asks whether a specialist encoder carries more than the model's own.
+`mmd encoders stage` reads each (up to 96 GB) source once and keeps the signals of the set's manifest
+(`{emb}/encoders/staged/<set>/<name>.npz`); then `mmd discordance --benchmarks own,prefusion,encoder:medsiglip,...`.
+Several of the CXR encoders were trained on MIMIC-CXR images (not on outcomes): read their AUROC as an upper
+reference. The per-modality table also gives `expected_auroc_only` (the
+benchmark's single-modality AUROC), so the best single modality and both late fusions sit next to early fusion
+(`auroc_reference`).
+
+**One probe design.** Every probe, on the model track and in every benchmark, is the readout's pipeline
+(StandardScaler → PCA-512 → classifier) Platt-calibrated by an inner 3-fold cross-validation (`Readout.estimator`),
+so tracks differ only in their input.
 
 **Readouts.** Every metric is computed for the model's own answer (`yes_log_odds`, else the logit of P(Yes)) and for
 every hidden-state readout × classifier (logistic regression; XGBoost where installed). Probes are cross-fitted on
@@ -201,8 +218,16 @@ the manifest folds, and donors come from the recipient's own fold, so no probe s
 **Alongside, per model and tier:** a demographic baseline (age + sex alone, same stays: what any model should beat);
 `low_capture` (capture < 0.05, where every ratio is noise); `benchmark_valid` (the benchmark reaches the best single
 modality's AUROC; read expected and excess values only where it does); `max_substitution_effect` (the negative
-control). Every model of a modality set is analysed on the **same stays**: those with every arm, draw and donor input
-stored for every model chosen (`results/zoo/discordance_cohort_<set>`).
+control). Every model of a modality set is analysed on the **same stays**: per tier, those with every arm, draw and
+donor input stored for every model chosen that has that tier (a model run on L1 only constrains L1;
+`results/zoo/discordance_cohort_<set>`).
+
+**Fusion across the zoo** (`mmd fusion`, `analysis/fusion.py`), from the discordance tables only:
+`fusion_levels` (AUROC per tier: best single modality, early fusion, every late fusion), `fusion_excess` (every
+tier: the note's excess discordance sensitivity against late fusion (encoder + note), one box per stage — prompt state,
+answer state, answer — per set; and the AUROC lost by fusing, early − late fusion (encoder + note), against it with
+one least-squares line; unreliable readouts hollow and left out), and the tables `fusion_stats` (least-squares fits: early on late
+fusion; ΔAUROC on each discordance measure) and `fusion_value`.
 
 ---
 
@@ -340,7 +365,7 @@ uv sync --frozen --group hf-modern
 #   llava-med:            .venv-llava-med  --group llava-med, then: uv run --no-sync mmd setup llava-med
 #   opentslm-*:           .venv-opentslm   --group opentslm, then: uv run --no-sync mmd setup open-flamingo
 #                         (open-flamingo 2.x for the Flamingo checkpoints; rerun after every sync of that group)
-#   chatts-8b, *-tsfeat:  .venv-hf-modern  (the hf-modern group also holds neurokit2 for the ECG measurements)
+#   chatts-8b, *-tsfeat:  .venv-hf-modern  (*-tsfeat read the staged x_ecg_machine table: `mmd data stage` first)
 uv run --no-sync mmd setup check                                  # CUDA: True
 uv run --no-sync mmd smoke-synthetic --model gemma3-4b --batch 4  # made-up inputs, every arm: no data needed
 
@@ -404,22 +429,22 @@ uv run mmd status --modset cxr_notes     # records needed vs stored, per model a
 single-modality runs a model reads pre-fusion vectors from (OpenTSLM: `sp-prefix`, `flamingo`). Nothing is written
 into the imported folders.
 
-### Step 3: analyse (CPU)
+### Steps 3 and 4: analyse and compare (CPU)
 ```bash
-uv run mmd analyse --model gemma3-4b --modset cxr_notes     # --no-charts / --no-selftest to skip those
-```
-It first runs a label-shuffle test (probes trained on shuffled outcomes should score AUROC ≈ 0.5), then probes every
-readout × classifier × tier and writes the tables and figures. Records not stored yet are skipped.
-
-### Step 4: compare
-```bash
-uv run mmd zoo --modset cxr_notes [--models llava-med,gemma3-4b] [--split-file <mimic-cxr-2.0.0-split.csv.gz>]
+uv run mmd encoders stage --modsets cxr_notes,ecg_notes    # once: standalone encoders for encoder:<name>
 uv run mmd discordance [--models llava-med,gemma3-4b,opentslm-sp] [--modsets ...] [--levels L3] \
-                       [--readouts answer,answer_mean_state] [--no-save]
-uv run mmd collect                       # every model × set stacked into v1/results/all/<table>
-uv run mmd bq link --modset cxr_notes    # optional: BigQuery external tables over the parquet results
+                       [--readouts answer,answer_mean_state] [--benchmarks own,prefusion] \
+                       [--classifiers 'Logistic regression'] [--workers 8] [--no-save]
+uv run mmd fusion                        # fusion level and excess discordance, across the zoo
+uv run mmd swap [--state answer|prompt] [--note-from <model>] [--standalone]
+                                         # Figures 1, 1b: late fusion with every encoder swapped in vs early fusion
+uv run mmd note-weight [--state answer|prompt] [--redraw]
+                                         # Figure 2: modality bias (excess DS, -1..+1) per model
+uv run mmd audit [--state answer|prompt] [--no-compute]
+                                         # Figure 3: train-only DS vs held-out AUROC when a modality misleads;
+                                         # computing the nested scores reads the vectors: run it on a VM
+uv run mmd bq link --modset cxr_notes    # optional: BigQuery external tables over the discordance tables
 ```
-`--split-file` adds a row per model restricted to stays whose baseline film is outside the MIMIC-CXR training split.
 
 `mmd discordance` ([Discordance](#discordance-against-a-late-fusion-benchmark)) runs every modality set the chosen
 models take and prints a per-model and a per-modality table.
@@ -431,6 +456,10 @@ models take and prints a per-model and a per-modality table.
   value once the signal is removed (`signal mean state`, the projector output) are skipped.
 - It only **reads** the stored runs (`emb/`, `cohort/`, `data/`); records it does not need (other strategies, prompt
   variants) are ignored, and no model needs rerunning when the analysis changes.
+- **`--workers 8`** analyses 8 models at once, one process each; cap each one's BLAS threads (`OMP_NUM_THREADS=4
+  OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4`) or they oversubscribe the cores.
+- **`MMD_RESULTS_RUN=<name>`** writes every result under `results/runs/<name>/` instead of the results folders, so a
+  re-analysis never overwrites them (e.g. `fusion_2026-11-23`, the standardized rescore).
 
 ### From Python (e.g. a notebook)
 ```python
@@ -438,8 +467,6 @@ from mmd import config
 from mmd.zoo import Zoo
 zoo = Zoo(config.load(), specs=['cxr_ecg_notes=e,x,n'])
 zoo.compatibility()                               # model × set
-zoo.analyse('gemma3-4b', 'cxr_notes')
-zoo.table(modset='cxr_notes')                     # info_share, reliance_share, bias per model and modality
 
 res = zoo.discordance_table(models=['llava-med', 'gemma3-4b'], readouts=['answer'], save=False)   # a dry run
 res.per_mod                                       # per modality: necessity, discordance sensitivity, expected, excess
@@ -469,13 +496,15 @@ v1/
   emb/<model>/imported/<run>/            runs made outside mmd, read only                 ← index import
   emb/<model>/lookups/<name>/            single-signal runs read for pre-fusion vectors   ← index import --lookup
   emb/encoders/<encoder>/                single-modality encoder embeddings (not read by mmd yet)
-  results/<model>/<set>/                 model.json + tables (.csv and .parquet)          ← analyse
-                                         discordance{,_model,_aurocs,_scores}             ← discordance
-  results/zoo/<set>.csv|parquet          the cross-model table                            ← zoo
+  results/<model>/<set>/                 discordance{,_model,_aurocs,_scores}             ← discordance
   results/zoo/discordance{,_model}       every model x set's discordance tables           ← discordance
   results/zoo/discordance_cohort_<set>   the stays every model of the set is analysed on  ← discordance
-  results/all/<table>.csv|parquet        every model × set stacked                        ← collect
-  figures/<model>/<set>/*.png            reference_shifts_*, auroc_*, temporal_*, reliance_*
+  results/zoo/fusion_*.{csv,png}         fusion level and excess discordance figures      ← fusion
+  results/zoo/<state>/                   swap_*.{csv,parquet}, swap_levels.png,           ← swap
+                                         fig1_early_vs_late.png, fig1b_encoder_swap.png
+                                         modality_bias.csv, fig2_modality_bias.png        ← note-weight
+                                         audit{,_folds}.csv, fig3_audit.png               ← audit
+  results/zoo/audit_cache/<state>/       nested audit scores per model                    ← audit
 ```
 `emb/<model>/index.parquet` and `sources.json` hold full paths. After copying or moving a version folder, run
 `mmd index rebuild --model <model>` for each model (and re-run `index import` for imported runs at their new
@@ -484,18 +513,11 @@ paths) before analysing.
 The store holds derived data only (embeddings, scores, record ids, results). Note text, images and signals are read
 at run time and never written there, as the MIMIC data use agreement requires.
 
-The tables `analyse` (and, last three rows, `discordance`) writes:
+The tables `discordance` writes (older result folders may also hold the tables of the retired `mmd analyse`, e.g.
+`summary_clean`, `reliance`, `informativeness`; they are left in place and still readable):
 
 | table | what it holds |
 |---|---|
-| `summary`, `summary_clean` | per tier × readout × classifier × perturbation: Δ risk in decedents and survivors, their gap (bootstrap CI), ΔAUROC; `_clean` drops rows a readout cannot react to |
-| `reference_shifts`, `auroc` | each perturbation against the reference, by outcome group; AUROC after each perturbation |
-| `auroc_by_draw` | donor perturbations scored per single donor vs the mean over donors |
-| `temporal` | within-patient swaps: representation similarity and outcome pull per modality |
-| `reliance`, `pairwise_dominance` | each modality's share of the effect; for every pair, which one dominates |
-| `informativeness`, `informativeness_per_stay` | AUROC of each "only m" arm and of all modalities together |
-| `selftest` | the label-shuffle test |
-| `per_stay`, `scores` | the per-stay long tables everything else is computed from |
 | `discordance`, `discordance_model` | (`mmd discordance`) per readout × classifier and modality: necessity, discordance sensitivity, substitution effect, their `expected_*` (late-fusion benchmark) and excess values, modality bias score; per readout × classifier: capture, demographic AUROC, benchmark validity, total modality bias, dominant modality |
 | `discordance_aurocs`, `discordance_scores` | the arm AUROCs (with the per-draw range) and the per-stay scores they come from |
 | `discordance_cohort_<set>` (zoo) | the stays every model of the set is analysed on, and which models defined them |
@@ -533,7 +555,7 @@ them on `ecg_notes`, `vitals_notes`, `labs_notes`, `vitals_labs_notes` and `ecg_
 | `opentslm-sp`, `-sp-gemma`, `-sp-3b` | Llama-3.2-1B, Gemma-3-1B, Llama-3.2-3B | soft prompt (patch encoder → tokens) | 12 leads, 100 Hz × 10 s, z-scored | hourly, one series per charted channel |
 | `opentslm-flamingo`, `-flamingo-gemma`, `-flamingo-3b` | the same three | gated cross-attention (perceiver) | same | same (zero-padded to the ECG's length when both are given) |
 | `chatts-8b` | Qwen3-8B | patch encoder → tokens; offset / scale / min / max quoted as text | 12 leads, 100 Hz × 10 s, in mV | hourly, raw units |
-| `qwen3-8b-tsfeat`, `llama3.1-8b-tsfeat` | Qwen3-8B, Llama-3.1-8B | none: text | measurements (rate, rhythm, PR, QRS, QT / QTc, axis) | every hourly value |
+| `qwen3-8b-tsfeat`, `llama3.1-8b-tsfeat` | Qwen3-8B, Llama-3.1-8B | none: text | the ECG cart's machine readout, verbatim (interval time points, axes, automated statements) | every hourly value |
 | `llama3.1-8b` (Zifan) | Llama-3.1-8B | none: text | – | summary (last value, range, hours charted) |
 
 What the comparisons isolate:
@@ -552,8 +574,7 @@ an ECG and / or a note; records with vitals or labs take `series_prompts.OpenTSL
 **Why no MIMIC-trained models.** A model trained on MIMIC-CXR (for example MedGemma, CheXagent, Lingshu, RadVLM or
 MAIRA-2) may have seen this cohort's films and reports, so its reliance could reflect memorisation rather than
 reading. Every model above is free of MIMIC training as far as its papers and model cards report. If one is ever
-added, set `mimic_exposure` in its `meta`: `mmd zoo --exclude-exposed` then drops it, and `--split-file` re-scores
-every model on stays whose baseline film is outside the MIMIC-CXR training split.
+added, set `mimic_exposure` in its `meta` and leave it out of `mmd discordance --models`.
 
 ### Adding a model
 1. Write `mmd/models/<name>.py`: a class decorated with `@register` that sets `name`, `hf_id`, `revision`, `group`,
@@ -587,8 +608,10 @@ every model on stays whose baseline film is outside the MIMIC-CXR training split
   read it from `yes_log_odds` and the hidden states rather than from P(Yes).
 - **ChatTS-8B** runs one record per forward (its merge step re-pads batches itself) and stores no
   `signal_mean_state`; its pre-fusion readouts are the series encoder's output per modality.
-- **ECG measurements** (`-tsfeat`) come from neurokit2 on lead II: the rate and rhythm are reliable, the wavelet
-  delineation of the QRS / QT boundaries less so (QRS reads long on simulated ECGs).
+- **ECG text** (`-tsfeat`) is the ECG cart's own readout of the tracing (MIMIC-IV-ECG `machine_measurements`, staged as
+  `x_ecg_machine`), pasted field by field as recorded, sentinel codes such as 29999 included. It replaced neurokit2
+  measurements on lead II (2026-11-19), whose wavelet intervals were implausible on this cohort (median QRS ~149 ms,
+  PR ~98 ms); the `-tsfeat` records were regenerated.
 - **First run of every model:** read the `--smoke` output (Yes / No token ids, the signal span, module names).
 - **New models, not yet run on a GPU:** `qwen3-vl-8b` (check ~256 merged tokens per film), `internvl3-8b` (check a
   signal span of 256, one tile), `llama3.1-8b` (check the prompt start: the Llama 3.1 template adds a system header).
