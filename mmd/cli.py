@@ -15,7 +15,10 @@ mmd/config.py); --cohort overrides the cohort version, --define adds modality se
                     [--benchmarks own,prefusion] [--classifiers 'Logistic regression']
     mmd encoders stage --modsets cxr_notes,ecg_notes [--names medsiglip,hubert-ecg]
     mmd fusion                 (fusion level and excess discordance across the zoo, from the discordance tables)
-    mmd swap [--readouts ...] [--note-from <model>] [--standalone]   (late fusion with swapped encoders vs early)
+    mmd swap [--readouts ...] [--first-from <model>] [--standalone]   (late fusion with swapped encoders vs early)
+    mmd analyze [--no-supplement]   (Figures 1-3 and the supplementary S1-S5, with the [mmd.analysis] settings)
+    mmd note-weight | audit [--state answer]   (Figures 2 and 3 one by one)
+    mmd pair-weight | same-outcome | compare-states   (Figures S2, S3, S5 one by one)
     MMD_RESULTS_RUN=<name> mmd ...   results under results/runs/<name>/, leaving the results folders untouched
     mmd status --modset cxr_notes
     mmd bq link --modset cxr_notes
@@ -310,72 +313,226 @@ def fusion(cohort: Optional[str] = CohortOpt):
           .to_string(index=False))
 
 
-StateOpt = typer.Option('answer', help="what the early fusion is read from: 'answer' (answer mean state; the main "
-                                        "analysis), 'prompt' (prompt mean / last state; sensitivity) or 'output' (the "
-                                        "model's own yes / no answer, no probe)")
+StateOpt = typer.Option(None, help="what the early fusion is read from: 'answer' (answer mean state; the main "
+                                   "analysis), 'prompt' (prompt mean / last state; sensitivity) or 'output' (the "
+                                   "model's own yes / no answer, no probe); default: analysis.state in mmd.toml")
+SetsOpt = typer.Option(None, help='comma list of modality sets (default: analysis.modsets in mmd.toml)')
+LevelOpt = typer.Option(None, help='tier (default: analysis.level in mmd.toml)')
+BootOpt = typer.Option(None, help='bootstrap resamples of the stays (default: analysis.n_boot in mmd.toml)')
+
+
+def _analysis(cohort, modsets=None, state=None, level=None, scored=True):
+    """(cfg, sets, state, level): the [mmd.analysis] settings unless given. Every set must be a known two-modality
+    set; with `scored`, sets without saved discordance scores for any of their models are left out."""
+    from .analysis.common import models, pair
+    cfg = _cfg(cohort)
+    sets = _list(modsets) or list(cfg.analysis_modsets)
+    for ms in sets:
+        _run(lambda: pair(cfg.modset(ms).mods))          # refuse unknown and non-two-modality sets before any work
+    if scored:
+        empty = [ms for ms in sets if not models(ms, None, cfg)]
+        if empty:
+            print(f'no saved discordance scores for {", ".join(empty)}: left out')
+        sets = [ms for ms in sets if ms not in empty]
+        if not sets:
+            raise typer.BadParameter('no set with saved discordance scores; run `mmd discordance` first')
+    return cfg, sets, state or cfg.analysis_state, level or cfg.analysis_level
 
 
 def _state_out(cfg, out, state):
     return out or f'{cfg.zoo_dir()}/{state}'
 
 
+def _record(cfg, out: str, sets, state: str, level: str):
+    """<out>/analysis_settings.json: the settings, sets, code version and library versions a run used."""
+    import dataclasses
+    import platform
+    from importlib.metadata import PackageNotFoundError, version
+    root = __file__.rsplit('/mmd/', 1)[0]
+    git = lambda *a: subprocess.run(['git', '-C', root, *a], capture_output=True, text=True).stdout.strip()
+    libs = {}
+    for lib in ('numpy', 'pandas', 'scipy', 'scikit-learn', 'matplotlib', 'joblib'):
+        try:
+            libs[lib] = version(lib)
+        except PackageNotFoundError:
+            libs[lib] = None
+    rec = dict(settings=dataclasses.asdict(cfg), modsets=list(sets), state=state, level=level,
+               commit=git('rev-parse', 'HEAD') or None, uncommitted=bool(git('status', '--porcelain', 'mmd')),
+               python=platform.python_version(), libraries=libs)
+    fsio.write_json(rec, f'{out}/analysis_settings.json')
+
+
 @app.command()
-def swap(modsets: str = typer.Option('cxr_notes,ecg_notes', help='comma list of modality sets'),
-         state: str = StateOpt,
+def swap(modsets: Optional[str] = SetsOpt, state: Optional[str] = StateOpt,
          readouts: str = typer.Option('', help="comma list of early-fusion readouts to keep instead of the state's"),
-         note_from: Optional[str] = typer.Option(None, help="one model's note score for every model (default: "
-                                                           "each model's own)"),
+         first_from: Optional[str] = typer.Option(None, help="one model's first-modality score for every model "
+                                                            "(default: each model's own)"),
          standalone: bool = typer.Option(False, help='also swap in standalone encoders not trained on MIMIC'),
-         boot: int = typer.Option(300, help='bootstrap resamples of the stays'),
-         level: str = typer.Option('L3', help='tier of Figures 1 and 1b'),
+         boot: Optional[int] = BootOpt, level: Optional[str] = LevelOpt,
          out: Optional[str] = typer.Option(None, help='output folder (default: results/zoo/<state> of the results run)'),
          cohort: Optional[str] = CohortOpt):
-    """Figures 1 and 1b: late fusion with each model's own and every swapped signal encoder against the model's
-    early fusion, from the saved discordance scores (run `mmd discordance` first)
+    """Figures 1 and 1b: late fusion with each model's own and every swapped encoder of the second modality against
+    the model's early fusion, from the saved discordance scores (run `mmd discordance` first)
     -> results/zoo/<state>/swap_*.{csv,parquet}, swap_levels.png, fig1_early_vs_late.png, fig1b_encoder_swap.png."""
     from .analysis import swap as SW
-    cfg = _cfg(cohort)
-    t = SW.report(cfg, _list(modsets), _state_out(cfg, out, state), note_from, standalone, _list(readouts), boot, level,
-                  state)
+    cfg, sets, state, level = _analysis(cohort, modsets, state, level)
+    t = SW.report(cfg, sets, _state_out(cfg, out, state), first_from, standalone, _list(readouts), boot or cfg.n_boot,
+                  level, state, margin=cfg.margin)
     if len(t):
         print(SW.summary(t).round(3).to_string(index=False))
 
 
 @app.command('note-weight')
-def note_weight(modsets: str = typer.Option('ecg_notes,cxr_notes', help='comma list of modality sets'),
-                state: str = StateOpt, level: str = typer.Option('L3', help='tier'),
-                boot: int = typer.Option(300, help='bootstrap resamples of the stays'),
-                redraw: bool = typer.Option(False, help='only redraw the figure from the saved modality_bias.csv'),
+def note_weight(modsets: Optional[str] = SetsOpt, state: Optional[str] = StateOpt, level: Optional[str] = LevelOpt,
+                boot: Optional[int] = BootOpt,
+                redraw: bool = typer.Option(False, help='only redraw the figures from the saved CSVs'),
                 out: Optional[str] = typer.Option(None, help='output folder (default: results/zoo/<state>)'),
                 cohort: Optional[str] = CohortOpt):
-    """Figure 2: each model's modality bias, its excess discordance sensitivity on one scale (-1 only the ECG / X-ray,
-    0 balanced late fusion, +1 only the note) from the note swap and the ECG / X-ray swap, from the saved discordance
-    scores -> results/zoo/<state>/modality_bias.csv, fig2_modality_bias.png."""
+    """Figure 2: each model's weight on the set's first modality (the note), read on the late-fusion curve of its
+    own probes under a swap of that modality, and its excess over the balanced and the weighted late fusion, from the
+    saved discordance scores
+    -> results/zoo/<state>/note_weight.csv, note_weight_curves.csv, fig2b_table.{csv,md}, fig2a_curves.png,
+    fig2b_weights.png, figS1_two_swaps.png."""
     from .analysis import noteweight as NW
-    cfg = _cfg(cohort)
+    cfg, sets, state, level = _analysis(cohort, modsets, state, level)
     folder = _state_out(cfg, out, state)
     if redraw:
-        print('saved', NW.redraw(folder, state, level))
+        print('saved', NW.redraw(folder))
         return
-    t = NW.report(cfg, _list(modsets), folder, state, level=level, n_boot=boot)
-    print(t[['label', 'auroc', 'ds_note', 'ds_lf_note', 'ds_only_note', 'lean_note', 'lean_note_lo', 'lean_note_hi', 'lean_signal']].round(3).to_string(index=False))
+    t = NW.report(cfg, sets, folder, state, level=level, n_boot=boot or cfg.n_boot, w_step=cfg.w_step)
+    print(NW.numbers(t).to_string(index=False))
+
+
+def _readout_folders(cfg, folder: str, state: str) -> dict:
+    """state -> folder of its outputs: the main state in `folder`, each of analysis.other_states in
+    <folder>/readout_<state>."""
+    return {state: folder, **{st: f'{folder}/readout_{st}' for st in cfg.analysis_other_states if st != state}}
+
+
+@app.command('compare-states')
+def compare_states(folder: Optional[str] = typer.Option(None, help='folder of the main state\'s outputs (default: '
+                                                                   'results/zoo/<state>); the other states are read '
+                                                                   'from its readout_<state> subfolders'),
+                   cohort: Optional[str] = CohortOpt):
+    """Figure S5: Figures 1-3 with the early fusion read at the main state and at each of analysis.other_states in
+    mmd.toml, from the summary tables of `swap`, `note-weight` and `audit` (run for each other state with
+    --state <state> --out <folder>/readout_<state>; `mmd analyze` does this)
+    -> <folder>/readout_compare.csv, readout_stats.csv, figS5_readout.png."""
+    from .analysis import states as ST
+    cfg, sets, state, level = _analysis(cohort)
+    folder = _state_out(cfg, folder, state)
+    t, _ = ST.report(_readout_folders(cfg, folder, state), folder, sets, level)
+    print(t[['label', 'state', 'auroc_early', 'diff', 'excess_balanced']].round(3).to_string(index=False))
+
+
+@app.command('donor-match')
+def donor_match(modsets: Optional[str] = SetsOpt, level: Optional[str] = LevelOpt,
+                out: Optional[str] = typer.Option(None, help='output folder (default: results/zoo/donors)'),
+                cohort: Optional[str] = CohortOpt):
+    """Donor match: how close each swap donor is to its recipient in age (donors share the recipient's fold
+    and age band x sex cell), with sex / fold / band checks and donor reuse, from the cohort manifest's donor plans
+    -> results/zoo/donors/donor_match.csv, fig_donor_match.png."""
+    from .analysis import donors as DN
+    cfg, sets, _, level = _analysis(cohort, modsets, level=level, scored=False)
+    s = DN.report(cfg, sets, out or f'{cfg.zoo_dir()}/donors', level)
+    print(s[['modset', 'family', 'band', 'recipients', 'pairs', 'median_abs_gap', 'abs_gap_q1', 'abs_gap_q3',
+             'within_5y', 'within_10y', 'max_abs_gap', 'same_sex', 'same_fold', 'same_band', 'outcome_as_planned',
+             'min_pool', 'donor_uses_median', 'donor_uses_max']].round(3).to_string(index=False))
+
+
+@app.command('pair-weight')
+def pair_weight(modsets: Optional[str] = SetsOpt, state: Optional[str] = StateOpt, level: Optional[str] = LevelOpt,
+                boot: Optional[int] = BootOpt,
+                out: Optional[str] = typer.Option(None, help='output folder (default: results/zoo/<state>)'),
+                cohort: Optional[str] = CohortOpt):
+    """Figure S2: the weight from every swap pair (model log-odds change regressed on the swapped modality's own
+    probe change; first-modality share = first slope / (first slope + second slope)) against Figure 2's w-hat, and the
+    dose-response, from the saved discordance scores (run `mmd note-weight` into the same folder first)
+    -> results/zoo/<state>/pair_weight.csv, pair_weight_bins.csv, figS2_pair_weight.png."""
+    from .analysis import pairweight as PW
+    cfg, sets, state, level = _analysis(cohort, modsets, state, level)
+    t = PW.report(cfg, sets, _state_out(cfg, out, state), state, level=level, n_boot=boot or cfg.n_boot)
+    print(t[['label', 'n_pairs', 'slope_first', 'slope_second', 'first_share', 'first_share_lo', 'first_share_hi',
+             'w_hat']].round(3).to_string(index=False))
+
+
+@app.command('same-outcome')
+def same_outcome(modsets: Optional[str] = SetsOpt, state: Optional[str] = StateOpt, level: Optional[str] = LevelOpt,
+                 boot: Optional[int] = BootOpt,
+                 out: Optional[str] = typer.Option(None, help='output folder (default: results/zoo/<state>)'),
+                 cohort: Optional[str] = CohortOpt):
+    """Figure S3: DS of the model and of its equal-weight late fusion when a modality is swapped in from a
+    same-outcome donor (the control) and from an opposite-outcome donor, from the saved discordance scores
+    -> results/zoo/<state>/same_outcome.csv, figS3_same_outcome.png."""
+    from .analysis import control as CT
+    cfg, sets, state, level = _analysis(cohort, modsets, state, level)
+    t = CT.report(cfg, sets, _state_out(cfg, out, state), state, level=level, n_boot=boot or cfg.n_boot)
+    print(t[['label', 'swapped', 'ds_model_opposite', 'ds_model_same', 'ds_late_opposite', 'ds_late_same']]
+          .round(3).to_string(index=False))
+
+
+ComputeOpt = typer.Option(True, help="compute the nested audit scores not yet cached (reads the vectors of each set's "
+                                     "cohort version, analysis.cohort in mmd.toml: run it on a VM in the bucket's "
+                                     "region)")
 
 
 @app.command()
-def audit(modsets: str = typer.Option('cxr_notes,ecg_notes', help='comma list of modality sets'),
-          state: str = StateOpt,
-          compute: bool = typer.Option(True, help='compute the nested audit scores not yet cached (reads the '
-                                                  'vectors: run it on a VM in the bucket\'s region)'),
-          models: str = typer.Option('', help='comma list (default: the paper models of each set)'),
-          boot: int = typer.Option(1000, help='bootstrap resamples of the held-out stays'),
+def audit(modsets: Optional[str] = SetsOpt, state: Optional[str] = StateOpt, level: Optional[str] = LevelOpt,
+          compute: bool = ComputeOpt,
+          models: str = typer.Option('', help='comma list (default: the default models of each set, common.ORDER)'),
+          boot: Optional[int] = typer.Option(None, help='bootstrap resamples of the held-out stays (default: '
+                                                        'analysis.n_boot_audit in mmd.toml)'),
           out: Optional[str] = typer.Option(None, help='output folder (default: results/zoo/<state>)'),
           cohort: Optional[str] = CohortOpt):
-    """Figure 3: discordance sensitivity to a misleading note on training folds only (nested, cached in
-    results/zoo/audit_cache/<state>) against held-out AUROC on all patients and on those whose note / signal is
-    misleading -> results/zoo/<state>/audit.csv, audit_folds.csv, fig3_audit.png."""
+    """Figure 3: the excess weight on the first modality from training folds only (nested, cached in
+    results/zoo/audit_cache/...) against held-out AUROC on patients whose first / second modality is misleading or
+    whose calls agree
+    -> results/zoo/<state>/audit.csv, audit_folds.csv, audit_curves.csv, audit_stats.csv, fig3a_balanced.png,
+    fig3b_weighted.png, figS4_selection.png (Figure 3 without the groups' selection on the outcome)."""
     from .analysis import audit as AU
-    zoo = _zoo(cohort, [])
-    AU.report(zoo.cfg, zoo, _list(modsets), _state_out(zoo.cfg, out, state), state, compute, _list(models) or None, boot)
+    cfg, sets, state, level = _analysis(cohort, modsets, state, level)
+    AU.report(cfg, sets, _state_out(cfg, out, state), state, compute, _list(models), boot or cfg.n_boot_audit, level,
+              cfg.w_step)
+
+
+@app.command()
+def analyze(compute: bool = ComputeOpt,
+            supplement: bool = typer.Option(True, help='also the supplementary Figures S2-S5'),
+            out: Optional[str] = typer.Option(None, help='output folder (default: results/zoo/<state>)'),
+            cohort: Optional[str] = CohortOpt):
+    """The paper analysis in one run, with the [mmd.analysis] settings of mmd.toml (sets, state, tier, w step,
+    bootstrap resamples, margin): Figure 1 (early vs late fusion), Figure 2 (the weight on the first modality) and
+    Figure 3 (that weight from training folds vs held-out AUROC), from the saved discordance scores, into one folder
+    with the settings used (analysis_settings.json). The supplementary figures extend them: S1 (Figure 2 from a swap
+    of the second modality), S2 (the weight from swap pairs), S3 (the same-outcome control), S4 (Figure 3 without
+    selection on the outcome) and S5 (Figures 1-3 at each of analysis.other_states, in readout_<state>/). Any
+    two-modality set; the note is the first modality when the set has one (analysis.common.pair)."""
+    from .analysis import audit as AU, control as CT, noteweight as NW, pairweight as PW, states as ST, swap as SW
+    cfg, sets, state, level = _analysis(cohort)
+    folder = _state_out(cfg, out, state)
+    _record(cfg, folder, sets, state, level)
+    print(f'── Figure 1 ({", ".join(sets)}; {state} state, {level}) -> {folder}')
+    SW.report(cfg, sets, folder, n_boot=cfg.n_boot, level=level, state=state, margin=cfg.margin)
+    print('── Figure 2')
+    print(NW.numbers(NW.report(cfg, sets, folder, state, level=level, n_boot=cfg.n_boot, w_step=cfg.w_step))
+          .to_string(index=False))
+    print('── Figure 3 (and Figure S4)')
+    AU.report(cfg, sets, folder, state, compute, None, cfg.n_boot_audit, level, cfg.w_step)
+    if not supplement:
+        return
+    print('── Figure S2: the weight from swap pairs')
+    PW.report(cfg, sets, folder, state, level=level, n_boot=cfg.n_boot)
+    print('── Figure S3: the same-outcome control')
+    CT.report(cfg, sets, folder, state, level=level, n_boot=cfg.n_boot)
+    folders = _readout_folders(cfg, folder, state)
+    for st, sub in folders.items():
+        if st == state:
+            continue
+        print(f'── Figure S5: Figures 1-3 at the {st} state -> {sub}')
+        SW.report(cfg, sets, sub, n_boot=cfg.n_boot, level=level, state=st, margin=cfg.margin)
+        NW.report(cfg, sets, sub, st, level=level, n_boot=cfg.n_boot, w_step=cfg.w_step)
+        AU.report(cfg, sets, sub, st, compute, None, cfg.n_boot_audit, level, cfg.w_step)
+    ST.report(folders, folder, sets, level)
 
 
 @app.command()
