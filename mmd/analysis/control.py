@@ -79,12 +79,12 @@ def chart(t: pd.DataFrame):
         tick.set_color(set_colour(ms, sets))
     first = mod_name(d['swapped'].iloc[0])
     ax.set_xlabel(f'DS, {first} swapped (share of the AUROC above chance lost)')
-    style(ax, f'Same-outcome control: the {first} swapped in from another patient', fontsize=10.5)
+    style(ax, f'Same-outcome control: the {first} swapped in from another patient', fontsize=10.5, pad=30)
     h = [plt.Line2D([], [], ls='', ms=7, mec=LOOK[k]['color'], mew=1.3, marker=LOOK[k]['marker'],
                     color=LOOK[k]['color'], mfc=LOOK[k]['mfc'],
                     label=f'{NAMES[k[0]]}, {"opposite" if k[1] == "opposite" else "same"}-outcome donor')
          for k in (('model', 'opposite'), ('late', 'opposite'), ('model', 'same'), ('late', 'same'))]
-    ax.legend(handles=h, fontsize=7.5, frameon=False, loc='lower right')
+    ax.legend(handles=h, fontsize=7.5, frameon=False, loc='lower left', bbox_to_anchor=(0, 1), ncol=2)
     n = ' and '.join(f'{int(g.n.iloc[0]):,} {set_label(ms)}' for ms, g in d.groupby('modset', sort=False))
     fig.text(.01, .005, f'Tier {d.level_id.iloc[0]}, 1-year mortality; {n} stays. Donors share the recipient\'s fold, '
                         'age band and sex; 5 draws. DS = (AUROC − mean AUROC with the swap) / (AUROC − 0.5). '
