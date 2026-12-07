@@ -1,25 +1,14 @@
-"""Late fusion with swapped signal encoders against each model's native early fusion, from the saved per-stay scores
-of the discordance analysis (discordance.analyse -> results/<model>/<set>/discordance_scores): no vectors are read and
-no probe is refitted, so it only needs `mmd discordance` to have run (with the prefusion benchmark).
+"""Early vs late fusion (Figure 1). For a two-modality set with modalities first and second (common.pair: the note
+first when the set has one), each model's probe on its hidden state after reading both together (early fusion) is
+compared with the late fusion of a first-only and a second-only probe, using the model's own encoder of the second
+modality or another model's or a standalone encoder swapped in. Each row also has the stacked (weighted) late fusion
+and the first-only and second-only AUROCs; differences use a paired, outcome-stratified stay bootstrap. Reads only
+the saved per-stay scores of `mmd discordance`.
 
-Every model of a set is analysed on one shared cohort with one fold partition per tier, so the cross-fitted,
-Platt-calibrated log-odds its `prefusion` benchmark stored are comparable across models:
-
-    signal score   S's 'without n' arm          the probe on encoder S's pre-fusion vector, signal-only input
-    note score     M's 'without <signal>' arm   the probe on M's prompt state, note-only input
-    late fusion    (signal score of S + note score of M) / 2      S = M: the native late fusion (prefusion benchmark)
-    early fusion   M's model track, reference input               the probe on M's hidden state reading both
-
-The note score is M's own by default (only the encoder changes), or one fixed model's (`note_from`). With
-`standalone`, standalone encoders (analysis.encoders, `encoder:<name>` benchmarks) not trained on MIMIC are swapped
-in too. Per (model, readout, encoder, tier): AUROCs and a paired, outcome-stratified stay bootstrap of late - early:
-`noninferior` (lower bound > MARGIN) and `superior` (lower bound > 0).
-
-    table(cfg, modset)   one row per comparison (and the signal-only / note-only AUROCs)
-    fig1(t)              Figure 1: per model, early fusion vs late fusion with its own encoder, and late - early
-    fig1b(t)             Figure 1b: the same with every encoder of the set swapped in (the note score stays the model's)
-    report(cfg, modsets, out, state)   -> <out>/swap_<set>.{csv,parquet}, swap_summary.csv, swap_levels.png,
-                         fig1_early_vs_late.png, fig1b_encoder_swap.png (`mmd swap`)
+    table(cfg, modset)                 one row per (model, readout, second-modality source, tier)
+    fig1(t), fig1b(t)                  early vs late fusion with the model's own encoder; with every encoder swapped in
+    report(cfg, modsets, out, state)   -> swap_<set>.csv, swap_summary.csv, swap_levels.png, fig1_early_vs_late.png,
+                                          fig1b_encoder_swap.png (`mmd swap`)
 """
 from typing import Dict, Iterable, Optional
 
@@ -30,13 +19,13 @@ from sklearn.metrics import roc_auc_score
 
 from .. import fsio
 from ..models.base import all_models
-from ..modsets import NOTE
-from .common import ANSWER_CLF, LR, ORDER, SET_LABEL, STATES, label, scores_path, style
+from .common import (ANSWER_CLF, ORDER, SET_LABEL, STATES, clf_of, label, mod_name, pair, scores_path, stacked, style,
+                     tier_folds, weight_share)
 from .discordance import ENCODER, PREFUSION
 
-MARGIN = -0.01
-N_BOOT = 300
-COLOURS = {'early': '#2a78d6', 'native': '#1baf7a', 'swap': '#eb6834'}
+COLOURS = {'early': '#2a78d6', 'native': '#1baf7a', 'swap': '#eb6834', 'weighted': '#1baf7a', 'first': '#b07cc6',
+           'second': '#c9a227'}
+HATCH = dict(hatch='\\\\\\', colour='#0d6b4d')                 # weighted late fusion: the late-fusion green, hatched
 ENC_COLOURS = ['#7f7f7f', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b', '#e377c2', '#17becf']
 
 
@@ -44,8 +33,8 @@ def models_with_scores(cfg, modset: str) -> list:
     return sorted(m for m in all_models() if fsio.exists(scores_path(cfg, m, modset)))
 
 
-def _signal_sources(standalone: bool) -> Dict[str, str]:
-    """benchmark -> label of the signal sources to swap in besides the models' own encoders."""
+def _second_sources(standalone: bool) -> Dict[str, str]:
+    """benchmark -> label of the second-modality sources to swap in besides the models' own encoders."""
     if not standalone:
         return {}
     from .encoders import ENCODERS
@@ -53,35 +42,47 @@ def _signal_sources(standalone: bool) -> Dict[str, str]:
 
 
 class Scores:
-    """One set's saved per-stay log-odds, per tier: signal scores per source, note scores and early fusion per model."""
+    """One set's saved per-stay log-odds, per tier: second-only scores per source, first-only scores and early fusion
+    per model."""
 
-    def __init__(self, cfg, modset: str, models: Optional[Iterable[str]] = None, clf: str = LR,
-                 standalone: bool = False):
+    def __init__(self, cfg, modset: str, models: Optional[Iterable[str]] = None, clf: Optional[str] = None,
+                 standalone: bool = False, readouts=None):
+        clf = clf or clf_of('answer', cfg)
         self.modset, self.clf = modset, clf
+        self.late = getattr(cfg, 'late_fusion', PREFUSION)   # 'own': per-readout sources; no encoder swaps
         self.models = sorted(models or models_with_scores(cfg, modset))
-        extra = _signal_sources(standalone)
-        self.signal: Dict[tuple, pd.Series] = {}          # (source, tier) -> score by stay
-        self.note: Dict[tuple, pd.Series] = {}            # (model, tier) -> score by stay
+        extra = _second_sources(standalone) if self.late == PREFUSION else {}
+        self.second: Dict[tuple, pd.Series] = {}          # (source, tier) -> second-only score by stay
+        self.first: Dict[tuple, pd.Series] = {}           # (model, tier) -> first-only score by stay
+        self.mods: tuple = ()                             # (first, second) modality keys
         self.early: Dict[tuple, pd.Series] = {}           # (model, tier, readout) -> score by stay
         self.y: Dict[str, pd.Series] = {}                 # tier -> outcome by stay
+        self.folds: Dict[str, pd.Series] = {}             # tier -> fold by stay
         for m in self.models:
             s_all = fsio.read_parquet(scores_path(cfg, m, modset))
             s = s_all[s_all.clf == clf]
-            sig = [x for x in s['mod'].unique() if x and x != NOTE][0]
+            self.mods = ka, kb = pair(s['mod'].unique())
             b = s[(s.track != 'model') & (s.arm == 'without')]
-            ro = sorted(b.readout.unique())[0]             # a benchmark's sources are the same for every readout
+            if self.late == PREFUSION:
+                ro = sorted(b.readout.unique())[0]         # the prefusion sources are the same for every readout
+            else:                                          # 'own' reads the early fusion's readout: one per model
+                ro = [r for r in sorted(b[b.benchmark == self.late].readout.unique()) if not readouts or r in readouts]
+                if len(ro) != 1:
+                    raise ValueError(f'{m}: late fusion {self.late!r} needs one readout (pass a state), got {ro}')
+                ro = ro[0]
             b = b[b.readout == ro]
-            for lv, g in b[b.benchmark == PREFUSION].groupby('level_id'):
-                self.signal[(m, lv)] = g[g['mod'] == NOTE].set_index('stay_id').score
-                self.note[(m, lv)] = g[g['mod'] == sig].set_index('stay_id').score
+            for lv, g in b[b.benchmark == self.late].groupby('level_id'):
+                self.second[(m, lv)] = g[g['mod'] == ka].set_index('stay_id').score    # without ka = only kb
+                self.first[(m, lv)] = g[g['mod'] == kb].set_index('stay_id').score
                 self.y.setdefault(lv, g.drop_duplicates('stay_id').set_index('stay_id').y)
-            for bench, label in extra.items():
+            for bench, src in extra.items():
                 for lv, g in b[b.benchmark == bench].groupby('level_id'):
-                    self.signal.setdefault((label, lv), g[g['mod'] == NOTE].set_index('stay_id').score)
+                    self.second.setdefault((src, lv), g[g['mod'] == ka].set_index('stay_id').score)
             e = s_all[s_all.clf.isin([clf, ANSWER_CLF]) & (s_all.track == 'model') & (s_all.arm == 'reference')]   # + the answer
             for (lv, r), g in e.groupby(['level_id', 'readout']):
                 self.early[(m, lv, r)] = g.set_index('stay_id').score
         self.levels = sorted(self.y)
+        self.folds = {lv: tier_folds(cfg, modset, lv) for lv in self.levels}
         self.extra = sorted(set(extra.values()))
 
 
@@ -89,44 +90,62 @@ def _auroc(y, v, i=None):
     return roc_auc_score(y if i is None else y[i], v if i is None else v[i])
 
 
-def table(cfg, modset: str, models=None, note_from: Optional[str] = None, standalone: bool = False,
-          readouts=None, n_boot: int = N_BOOT, seed: int = 0, sc: Optional[Scores] = None) -> pd.DataFrame:
-    """One row per (tier, model, readout, signal source): AUROCs of early fusion, late fusion, the signal-only and
-    note-only scores, and late - early with its bootstrap 95% interval. note_from: one model's note score for every
-    model (default: each model's own). readouts: names to keep (default: every post-fusion readout)."""
-    sc = sc or Scores(cfg, modset, models, standalone=standalone)
+def table(cfg, modset: str, models=None, first_from: Optional[str] = None, standalone: bool = False,
+          readouts=None, n_boot: int = 300, seed: int = 0, sc: Optional[Scores] = None,
+          margin: float = -0.01, clf: Optional[str] = None) -> pd.DataFrame:
+    """One row per (tier, model, readout, second-modality source): AUROCs of early fusion, late fusion, the
+    first-only and second-only scores, and late - early with its bootstrap 95% interval, non-inferior when its lower
+    end is above `margin`. first_from: one model's first-only score for every model (default: each model's own).
+    readouts: names to keep (default: every post-fusion readout). clf: the classifier the scores were read with
+    (default: common.clf_of('answer'))."""
+    sc = sc or Scores(cfg, modset, models, clf=clf, standalone=standalone, readouts=readouts)
     rows = []
     for k, lv in enumerate(sc.levels):
-        here = [m for m in sc.models if (m, lv) in sc.signal]
-        sources = here + [x for x in sc.extra if (x, lv) in sc.signal]
-        st = sorted(set.intersection(*[set(sc.signal[(s, lv)].index) for s in sources]))
+        here = [m for m in sc.models if (m, lv) in sc.second]
+        sources = here + [x for x in sc.extra if (x, lv) in sc.second]
+        st = sorted(set.intersection(*[set(sc.second[(s, lv)].index) for s in sources]))
         y = sc.y[lv].loc[st].to_numpy()
+        folds = sc.folds[lv].reindex(st).to_numpy()
         rng = np.random.default_rng([seed, k])            # one draw per tier, shared by every comparison (paired)
         pos, neg = np.flatnonzero(y == 1), np.flatnonzero(y == 0)
         idx = [np.concatenate([rng.choice(pos, len(pos)), rng.choice(neg, len(neg))]) for _ in range(n_boot)]
-        sig = {s: sc.signal[(s, lv)].loc[st].to_numpy() for s in sources}
+        sec = {s: sc.second[(s, lv)].loc[st].to_numpy() for s in sources}
         for m in here:
-            nm = note_from or m
-            if (nm, lv) not in sc.note:
+            nm = first_from or m
+            if (nm, lv) not in sc.first:
                 continue
-            note = sc.note[(nm, lv)].loc[st].to_numpy()
+            fst = sc.first[(nm, lv)].loc[st].to_numpy()
+            weighted = {s: stacked(y, folds, np.column_stack([fst, sec[s]])) for s in sources}
+            boot_auc = lambda v: np.array([_auroc(y, v, i) for i in idx])
+            b_first = boot_auc(fst)
             for (mm, l, r), ev in sc.early.items():
                 if mm != m or l != lv or (readouts and r not in readouts):
                     continue
                 ev = ev.loc[st].to_numpy()
                 a_early = _auroc(y, ev)
                 b_early = np.array([_auroc(y, ev, i) for i in idx])
-                for s in sources:
-                    late = (sig[s] + note) / 2
-                    d = np.array([_auroc(y, late, i) for i in idx]) - b_early
-                    lo, hi = np.percentile(d, [2.5, 97.5])
+                ci = lambda b: tuple(np.percentile(b - b_early, [2.5, 97.5]))
+                d_first = ci(b_first)
+                for s in (sources if sc.late == PREFUSION else [m]):   # 'own': the model's own sources only
+                    late = (sec[s] + fst) / 2
+                    lo, hi = ci(boot_auc(late))
                     a_late = _auroc(y, late)
-                    rows.append(dict(modset=modset, level_id=lv, model=m, readout=r, signal_source=s,
-                                     native=(s == m), standalone=s in sc.extra, note_from=nm, n=len(st),
+                    wl, _, w = weighted[s]
+                    w_lo, w_hi = ci(boot_auc(wl))
+                    s_lo, s_hi = ci(boot_auc(sec[s]))
+                    rows.append(dict(modset=modset, level_id=lv, model=m, readout=r, first=sc.mods[0],
+                                     second=sc.mods[1], second_source=s, native=(s == m), standalone=s in sc.extra,
+                                     first_from=nm, n=len(st),
                                      died=int(y.sum()), auroc_early=a_early, auroc_late=a_late,
-                                     auroc_signal_only=_auroc(y, sig[s]), auroc_note_only=_auroc(y, note),
+                                     auroc_first_only=_auroc(y, fst), auroc_second_only=_auroc(y, sec[s]),
                                      diff=a_late - a_early, diff_lo=lo, diff_hi=hi,
-                                     noninferior=bool(lo > MARGIN), superior=bool(lo > 0), inferior=bool(hi < 0)))
+                                     noninferior=bool(lo > margin), superior=bool(lo > 0), inferior=bool(hi < 0),
+                                     auroc_late_weighted=_auroc(y, wl), first_weight=w[0], second_weight=w[1],
+                                     first_share=weight_share(w),
+                                     diff_weighted=_auroc(y, wl) - a_early, diff_weighted_lo=w_lo, diff_weighted_hi=w_hi,
+                                     diff_first=_auroc(y, fst) - a_early, diff_first_lo=d_first[0],
+                                     diff_first_hi=d_first[1], diff_second=_auroc(y, sec[s]) - a_early,
+                                     diff_second_lo=s_lo, diff_second_hi=s_hi))
     return pd.DataFrame(rows)
 
 
@@ -150,8 +169,8 @@ def levels_chart(t: pd.DataFrame):
         for i, lv in enumerate(levels):
             g = d[d.level_id == lv]
             groups = [(g.drop_duplicates(['model', 'readout']).auroc_early, 'early'),
-                      (g[g.native].drop_duplicates(['model', 'note_from']).auroc_late, 'native'),
-                      (g[~g.native].drop_duplicates(['model', 'note_from', 'signal_source']).auroc_late, 'swap')]
+                      (g[g.native].drop_duplicates(['model', 'first_from']).auroc_late, 'native'),
+                      (g[~g.native].drop_duplicates(['model', 'first_from', 'second_source']).auroc_late, 'swap')]
             for j, (v, k) in enumerate(groups):
                 if not len(v):
                     continue
@@ -166,11 +185,12 @@ def levels_chart(t: pd.DataFrame):
         ax.set_ylabel('AUROC')
         ax.grid(axis='y', alpha=.3)
         style(ax, SET_LABEL.get(ms, ms))
-    handles = [plt.Rectangle((0, 0), 1, 1, fc=COLOURS[k] + '55', ec=COLOURS[k]) for k in COLOURS]
-    fig.legend(handles, ['early fusion (probe on the model reading both)', 'late fusion: own encoder + note',
-                         "late fusion: another encoder + note"], loc='upper center', ncol=3, frameon=False)
-    fig.text(.5, .01, 'Same stays, folds and probe design throughout. Late fusion = mean log-odds of a signal probe and '
-                      'a note probe. Encoders not trained on MIMIC.', ha='center', fontsize=8, color='grey')
+    handles = [plt.Rectangle((0, 0), 1, 1, fc=COLOURS[k] + '55', ec=COLOURS[k]) for k in ('early', 'native', 'swap')]
+    n = mod_name(t['first'].iloc[0])
+    fig.legend(handles, ['early fusion (probe on the model reading both)', f'late fusion: own encoder + {n}',
+                         f'late fusion: another encoder + {n}'], loc='upper center', ncol=3, frameon=False)
+    fig.text(.5, .01, f'Same stays, folds and probe design throughout. Late fusion = mean log-odds of a probe on the '
+                      f'encoder and a {n} probe. Encoders not trained on MIMIC.', ha='center', fontsize=8, color='grey')
     fig.tight_layout(rect=(0, .04, 1, .92))
     return fig
 
@@ -192,24 +212,52 @@ def _rows(t: pd.DataFrame) -> list:
     return out
 
 
-def fig1(t: pd.DataFrame, level: str = 'L3', note: str = ''):
-    """Figure 1: per model, AUROC of early fusion and of late fusion with its OWN encoder (left), and late - early
+FIG1_DIFFS = (('diff', 'native', 'o'), ('diff_weighted', 'weighted', 's'), ('diff_first', 'first', '^'),
+              ('diff_second', 'second', 'v'))
+
+
+def _fig1_bars(t: pd.DataFrame) -> tuple:
+    """(column, colour key, legend text) of the Figure 1 bars, named after the set's modalities."""
+    n, s = mod_name(t['first'].iloc[0]), ' / '.join(dict.fromkeys(mod_name(m) for m in t['second']))
+    return (('auroc_early', 'early', f'early fusion: the model reads {n} + {s}'),
+            ('auroc_late', 'native', f'late fusion, equal weights: ({s}-only + {n}-only) / 2'),
+            ('auroc_late_weighted', 'weighted', 'late fusion, weighted'),
+            ('auroc_first_only', 'first', f'{n} only (probe on the {n}-only input)'),
+            ('auroc_second_only', 'second', f'{s} only (probe on the {s}-only input)'))
+
+
+def fig1(t: pd.DataFrame, level: str = 'L3', suffix: str = '', margin: float = -0.01):
+    """Figure 1: per model, AUROC of early fusion, of late fusion with its OWN encoder (equal-weight and
+    weighted), and of the first-only and second-only probes (left); each one's AUROC minus early fusion's
     with its 95% paired stay-bootstrap interval (right)."""
     nat = _one_readout(t[(t.level_id == level) & t.native])
     rows = _rows(nat)
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(12.5, 5.2), gridspec_kw=dict(width_ratios=[1.25, 1]))
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(15, 7), gridspec_kw=dict(width_ratios=[1.45, 1]))
     sets = list(dict.fromkeys(ms for ms, _ in rows))
-    gap = {ms: 0.5 * (len(sets) - 1 - i) for i, ms in enumerate(sets)}
+    gap = {ms: 0.6 * (len(sets) - 1 - i) for i, ms in enumerate(sets)}
     ys = [len(rows) - 1 - i + gap[ms] for i, (ms, _) in enumerate(rows)]
+    bars = [b for b in _fig1_bars(nat) if b[0] in nat]
+    w = .84 / len(bars)
     for i, ((ms, m), y) in enumerate(zip(rows, ys)):
         r = nat[(nat.modset == ms) & (nat.model == m)].iloc[0]
-        a1.bar(i - .2, r.auroc_early - .5, .38, bottom=.5, color=COLOURS['early'], edgecolor='k', lw=.5)
-        a1.bar(i + .2, r.auroc_late - .5, .38, bottom=.5, color=COLOURS['native'], edgecolor='k', lw=.5)
-        a2.errorbar(r['diff'], y, xerr=[[r['diff'] - r.diff_lo], [r.diff_hi - r['diff']]], fmt='o',
-                    color=COLOURS['native'], mec='k', ms=8, capsize=3)
+        for j, (col, key, _) in enumerate(bars):
+            x = i - .42 + w * (j + .5)
+            if key == 'weighted':                       # hatch in a darker green under the usual black outline
+                a1.bar(x, r[col] - .5, w, bottom=.5, color=COLOURS[key], edgecolor=HATCH['colour'], lw=0,
+                       hatch=HATCH['hatch'])
+                a1.bar(x, r[col] - .5, w, bottom=.5, fill=False, edgecolor='k', lw=.5)
+            else:
+                a1.bar(x, r[col] - .5, w, bottom=.5, color=COLOURS[key], edgecolor='k', lw=.5)
+        for j, (col, key, mk) in enumerate(d for d in FIG1_DIFFS if d[0] in r):
+            yy = y + (1.5 - j) * .17
+            eb = a2.errorbar(r[col], yy, xerr=[[r[col] - r[col + '_lo']], [r[col + '_hi'] - r[col]]], fmt=mk,
+                             color=COLOURS[key], mec='k', ms=6.5, capsize=2.5, lw=1.2)
+            if key == 'weighted':
+                eb[2][0].set_linestyle('--')
     a1.set_xticks(range(len(rows)))
     a1.set_xticklabels([label(m) for _, m in rows], rotation=35, ha='right', fontsize=8.5)
-    a1.set_ylim(.5, max(nat.auroc_late.max(), nat.auroc_early.max()) + .03)
+    top = max(nat[c].max() for c, _, _ in bars)
+    a1.set_ylim(.5, top + .05)
     a1.set_ylabel(f'AUROC ({level})')
     start = 0
     for ms in sets:
@@ -218,25 +266,34 @@ def fig1(t: pd.DataFrame, level: str = 'L3', note: str = ''):
         if start:
             a1.axvline(start - .5, color='#cccccc', lw=1)
         start += n
-    a1.legend([plt.Rectangle((0, 0), 1, 1, fc=COLOURS['early'], ec='k'), plt.Rectangle((0, 0), 1, 1, fc=COLOURS['native'], ec='k')],
-              ['early fusion: the model reads note + signal', 'late fusion: own encoder + own note score'],
-              loc='upper right', fontsize=8, frameon=False)
+    patch = lambda k: ((plt.Rectangle((0, 0), 1, 1, fc=COLOURS[k], ec=HATCH['colour'], lw=0, hatch=HATCH['hatch']),
+                        plt.Rectangle((0, 0), 1, 1, fill=False, ec='k', lw=.5)) if k == 'weighted'
+                       else plt.Rectangle((0, 0), 1, 1, fc=COLOURS[k], ec='k'))
+    a1.legend([patch(k) for _, k, _ in bars], [txt for _, _, txt in bars],
+              loc='upper center', bbox_to_anchor=(.5, -.36), ncol=2, fontsize=7.5, frameon=False)
     a2.set_yticks(ys)
     a2.set_yticklabels([label(m) for _, m in rows], fontsize=8.5)
     a2.axvline(0, color='k', lw=1)
-    a2.axvline(MARGIN, color='grey', ls='--', lw=1)
-    a2.set_xlabel('late − early fusion AUROC (95% interval)\n> 0: late fusion better')
-    style(a1, 'AUROC: early vs late fusion', pad=14)
-    style(a2, 'Difference', pad=14)
-    fig.text(.01, .005, f'{level}{note}, logistic-regression probes, same stays and folds for both. Dashed: non-inferiority '
-                        f'margin {MARGIN}. Interval: paired, outcome-stratified stay bootstrap.', fontsize=7, color='grey')
+    a2.axvline(margin, color='grey', ls='--', lw=1)
+    a2.set_xlabel('AUROC − early fusion AUROC (95% interval)\n> 0: better than early fusion')
+    a2.legend([plt.Line2D([], [], marker=mk, ls='--' if k == 'weighted' else '-', color=COLOURS[k], mec='k')
+               for _, k, mk in FIG1_DIFFS],
+              ['late, equal weights', 'late, weighted'] + [txt.split(' (')[0] for _, k, txt in bars
+                                                            if k in ('first', 'second')], fontsize=7.5,
+              loc='upper center', bbox_to_anchor=(.5, -.36), ncol=2, frameon=False)
+    style(a1, 'a', pad=14, fontweight='bold')                  # titles are set in the paper
+    style(a2, 'b', pad=14, fontweight='bold')
+    fig.text(.01, .005, f'{level}{suffix}, logistic-regression probes, same stays and folds throughout. Weighted late fusion: '
+                        f'logistic regression of the outcome on the two single-modality log-odds, cross-fitted on the folds. '
+                        f'Grey dashed line: non-inferiority margin {margin}. Interval: paired, outcome-stratified stay bootstrap.',
+             fontsize=7, color='grey')
     fig.tight_layout(rect=(0, .03, 1, 1))
     return fig
 
 
-def fig1b(t: pd.DataFrame, level: str = 'L3', note: str = ''):
+def fig1b(t: pd.DataFrame, level: str = 'L3', suffix: str = '', margin: float = -0.01):
     """Figure 1b: per model, AUROC of early fusion and of late fusion with EVERY model encoder of the set (own:
-    hatched / diamond; the note score is always the model's own) (left), and every late - early (right)."""
+    hatched / diamond; the first-only score is always the model's own) (left), and every late - early (right)."""
     d = _one_readout(t[(t.level_id == level) & ~t.standalone])
     sets = [ms for ms in ORDER if ms in set(d.modset)] + sorted(set(d.modset) - set(ORDER))
     sizes = [d[d.modset == ms].model.nunique() for ms in sets]
@@ -252,7 +309,7 @@ def fig1b(t: pd.DataFrame, level: str = 'L3', note: str = ''):
             gm = g[g.model == m]
             a1.bar(i - .4 + w / 2, gm.auroc_early.iloc[0] - .5, w, bottom=.5, color=COLOURS['early'], edgecolor='k', lw=.4)
             for j, e in enumerate(models):
-                r = gm[gm.signal_source == e]
+                r = gm[gm.second_source == e]
                 if not len(r):
                     continue
                 r, own = r.iloc[0], e == m
@@ -269,33 +326,35 @@ def fig1b(t: pd.DataFrame, level: str = 'L3', note: str = ''):
         a2.set_yticks(range(len(models)))
         a2.set_yticklabels([label(m) for m in models[::-1]], fontsize=8.5)
         a2.axvline(0, color='k', lw=1)
-        a2.axvline(MARGIN, color='grey', ls='--', lw=1)
+        a2.axvline(margin, color='grey', ls='--', lw=1)
         a2.set_xlabel('late − early fusion AUROC (95% interval)')
         style(a2, f'{SET_LABEL.get(ms, ms)}: difference per encoder', fontsize=10)
         h = [plt.Rectangle((0, 0), 1, 1, fc=COLOURS['early'], ec='k')] + [plt.Rectangle((0, 0), 1, 1, fc=colour[e], ec='k') for e in models]
         a1.legend(h, ['early fusion (original model)'] + [f'late fusion, encoder of {label(e)}' for e in models], fontsize=7,
                   frameon=False, loc='upper left', bbox_to_anchor=(1.0, 1.0))
-    fig.text(.01, .005, f"{level}{note}. Late fusion = mean log-odds of a signal probe on the chosen encoder and the model's own "
-                        f"note probe. Hatched / diamond: the model's own encoder. Dashed: non-inferiority margin {MARGIN}.",
+    fig.text(.01, .005, f"{level}{suffix}. Late fusion = mean log-odds of a probe on the chosen encoder and the model's own "
+                        f"{mod_name(t['first'].iloc[0])} probe. Hatched / diamond: the model's own encoder. Dashed: non-inferiority margin {margin}.",
              fontsize=7, color='grey')
     fig.tight_layout(rect=(0, .02, 1, 1))
     return fig
 
 
-def report(cfg, modsets: Iterable[str], out: str, note_from: Optional[str] = None, standalone: bool = False,
-           readouts=None, n_boot: int = N_BOOT, level: str = 'L3', state: Optional[str] = None,
-           models=None) -> pd.DataFrame:
+def report(cfg, modsets: Iterable[str], out: str, first_from: Optional[str] = None, standalone: bool = False,
+           readouts=None, n_boot: int = 300, level: str = 'L3', state: Optional[str] = None,
+           models=None, margin: float = -0.01) -> pd.DataFrame:
     """Every set's table -> <out>/swap_<set>.{csv,parquet}, the summary -> swap_summary.csv, and the figures.
-    state ('answer' / 'prompt'): that state's readouts only (unless `readouts` is given). models: per set, only these
-    (default: the paper's models, common.ORDER, where the set has them; else every model with saved scores)."""
+    state ('answer' / 'prompt' / 'output'): that state's readouts, read with its classifier (common.clf_of), only
+    (unless `readouts` is given). models: per set, only these
+    (default: the models of common.ORDER where the set has them; else every model with saved scores)."""
     readouts = readouts or (list(STATES[state]) if state else None)
     tabs = []
     for ms in modsets:
         have = models_with_scores(cfg, ms)
         use = [m for m in (models or ORDER.get(ms) or have) if m in have]
-        t = table(cfg, ms, models=use, note_from=note_from, standalone=standalone, readouts=readouts, n_boot=n_boot)
+        t = table(cfg, ms, models=use, first_from=first_from, standalone=standalone, readouts=readouts, n_boot=n_boot,
+                  margin=margin, clf=clf_of(state, cfg) if state else None)
         if not len(t):
-            print(f'{ms}: no saved discordance scores with the prefusion benchmark')
+            print(f'{ms}: no saved discordance scores with the {cfg.late_fusion} late fusion')
             continue
         fsio.write_csv(t, f'{out}/swap_{ms}.csv')
         fsio.write_parquet(t, f'{out}/swap_{ms}.parquet')
@@ -304,9 +363,11 @@ def report(cfg, modsets: Iterable[str], out: str, note_from: Optional[str] = Non
         return pd.DataFrame()
     t = pd.concat(tabs, ignore_index=True)
     fsio.write_csv(summary(t), f'{out}/swap_summary.csv')
-    note = f', {state} state' if state else ''
-    for name, fig in (('swap_levels', levels_chart(t)), ('fig1_early_vs_late', fig1(t, level, note)),
-                      ('fig1b_encoder_swap', fig1b(t, level, note))):
+    suffix = f', {state} state' if state else ''
+    figs = [('swap_levels', levels_chart(t)), ('fig1_early_vs_late', fig1(t, level, suffix, margin))]
+    if cfg.late_fusion == PREFUSION:                       # encoder swaps exist only for the prefusion late fusion
+        figs.append(('fig1b_encoder_swap', fig1b(t, level, suffix, margin)))
+    for name, fig in figs:
         print('saved', fsio.savefig(fig, f'{out}/{name}.png', dpi=170))
         plt.close(fig)
     return t

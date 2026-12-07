@@ -1,15 +1,11 @@
-"""Standalone single-modality encoders: embeddings of every MIMIC-CXR image / MIMIC-IV-ECG recording made outside the
-zoo ({emb}/encoders/), used as late-fusion evidence for the signal (the `encoder:<name>` benchmarks of
-analysis.discordance). Same cohort, arms, donors, probe and note evidence as every other benchmark; only the
-signal's representation changes.
+"""Standalone single-modality encoders: embeddings of MIMIC-CXR images and MIMIC-IV-ECG recordings produced outside the
+model zoo, used as alternative signal evidence in late fusion (the `encoder:<name>` benchmarks of discordance). Cohort,
+arms, donors, probe and note evidence are unchanged; only the signal's representation differs. Large sources are
+streamed, keeping only the rows the cohort needs.
 
-    ENCODERS                     name -> Encoder: modality, source file(s), how a stored vector reduces to one row
-    stage(cfg, manifest, name)   the vectors of every signal the manifest's slots hold, read once from the (large)
-                                 source -> {emb}/encoders/staged/<modset>/<name>.npz   (mmd encoders stage)
-    embeddings(cfg, manifest, name)   probe.Embeddings over the staged vectors (lookup by slot; mean slot = mean)
-
-Sources are read as streams: a numeric array row by row (49-96 GB sources never sit in memory), a pickled (object)
-array whole, a CSV in chunks; only the rows of the manifest's signals are kept.
+    ENCODERS, get(name)               registered encoders: modality, source files, reduction to one vector per record
+    stage(cfg, manifest, name)        -> {emb}/encoders/staged/<modset>/<name>.npz (`mmd encoders stage`)
+    embeddings(cfg, manifest, name)   probe.Embeddings over the staged vectors
 """
 import zipfile
 from dataclasses import dataclass

@@ -1,88 +1,16 @@
-"""Discordance: how much each modality can mislead a model, against how much a fair combination of the model's own
-single-modality evidence would be misled.
+"""Discordance for one model and one modality set: how much a conflicting modality misleads the model, compared with
+how much a late fusion of the model's own single-modality evidence is misled. Each stay is scored with its own inputs
+(reference), with one modality removed (without), and with one modality from a donor in the same fold, age band and
+sex who had the same outcome (matched, a negative control) or the opposite outcome (counterfactual). The model track
+is a cross-fitted, Platt-calibrated probe on the model's hidden state, or the model's own yes / no answer; the
+benchmark track averages single-modality probes (the model's own single-input states, its pre-fusion encoder output
+with the note-only state, or a standalone encoder). From the per-arm AUROCs it reports necessity, discordance
+sensitivity DS = (AUROC_ref - AUROC_counterfactual) / (AUROC_ref - 0.5), the substitution effect, their excess over
+the benchmark and an age + sex baseline, and saves the per-stay scores the figure modules read.
 
-Four arms, scored on the SAME stays (paired), so differences between arms are never differences between patients:
-
-    arm              the input                                        in the manifest
-    reference        every modality the stay's own                     config 'ref'
-    without m        modality m removed                                ablate, slot m
-    matched m        m from a same-outcome donor                       matched, slot m        (one AUROC per draw)
-    counterfactual m m from an opposite-outcome donor (conflicting)    counterfactual, slot m (one AUROC per draw)
-
-plus, for the benchmark, each stay's (and each donor's) "only m" input (the core ablation keeping only m).
-
-Two tracks, each reduced to the same metrics:
-
-    model track       the model's score for each arm's input (early fusion: the model reads every modality)
-    benchmark track   a late fusion: one calibrated probe per modality, trained on that modality's single-input
-                      evidence, gives log-odds lo_m; the benchmark score is their average.
-                      Arms: reference = mean_m lo_m(own); without m = mean over the other modalities;
-                      matched / counterfactual m = the DONOR's lo_m averaged with the stay's own other modalities.
-                      It is what the model would do under each perturbation if it simply added up the evidence
-                      from each modality alone ("expected").
-
-Benchmarks: where each modality's single-input evidence is read (several per frame, one model track):
-
-    own               every modality from the frame's own readout on the "only m" inputs: the late fusion of the
-                      model's single-modality states (for the answer: its single-input answers)
-    prefusion         the signal from the model's ENCODER (the pre-fusion readout, ENCODER_READOUT: what the signal
-                      encoder hands to the LLM, before any fusion), the note from the model's prompt state on the
-                      note-only input. One benchmark for every readout of a model, so the answer, the answer state
-                      and the prompt state are all measured against the same evidence-before-fusion.
-    encoder:<name>    as prefusion, with the signal from a standalone encoder outside the zoo (analysis.encoders,
-                      e.g. encoder:medsiglip, encoder:hubert-ecg; staged first with `mmd encoders stage`)
-
-One probe design everywhere (Readout.estimator): the readout's pipeline (StandardScaler -> PCA -> classifier),
-Platt-calibrated (sigmoid, inner 3-fold cross-validation), so log-odds are on one scale whatever the classifier.
-The model track and every benchmark source use it, so tracks differ only in their input.
-
-A frame is one Readout (what is scored, with which classifier):
-
-    answer            the model's own answer, yes_log_odds (else logit P(Yes)). The model track uses it as is; the
-                      own benchmark's per-modality "probe" is a one-variable logistic calibration of the only-m
-                      answer; the prefusion benchmark is the same as for every readout (logistic regression).
-    probes            every vector readout x classifier (probe.default_classifiers: logistic regression, and
-                      XGBoost where it is installed). The model track is the probe fitted on the reference inputs
-                      and applied unchanged to every arm; each benchmark source is the same classifier fitted on its
-                      single-input evidence.
-
-Every probe is cross-fitted on the manifest's folds: fitted on the other folds, it scores the held-out fold's stays
-and their donors (donors come from the recipient's own fold, so no probe has seen a stay it scores). Donor arms are
-scored PER DRAW and their AUROC is the mean over draws of one AUROC per draw: averaging the scores over donors first
-would inflate the matched AUROC and deflate the counterfactual one.
-
-Per modality m, on each track (capture = AUROC(reference) − 0.5):
-
-    necessity                 (AUROC(reference) − AUROC(without m)) / capture        lost when m is absent
-    discordance sensitivity   (AUROC(reference) − AUROC(counterfactual m)) / capture lost when m conflicts
-    substitution effect       AUROC(reference) − AUROC(matched m)                    negative control, ≈ 0
-    discordance gap           discordance sensitivity − necessity                    descriptive
-    need share / conflict share   necessity / Σ, discordance sensitivity / Σ         (negatives clipped to 0)
-
-and between the tracks (expected_* = the benchmark's value):
-
-    excess necessity                  necessity − expected necessity
-    excess discordance sensitivity    discordance sensitivity − expected discordance sensitivity   (headline:
-                                      > 0 m misleads the model more than its own evidence from m justifies)
-    modality bias score               conflict share − expected conflict share (Σ = 0)
-
-Per frame: total modality bias = ½ Σ |modality bias score|, the dominant modality, `low_capture` (capture <
-MIN_CAPTURE: every ratio divides by capture) and `benchmark_valid` (the benchmark's reference AUROC reaches the best
-single modality's: a fair combination should do at least as well as its best part; expected and excess values of an
-invalid benchmark are reported but should not be read).
-
-Demographic baseline: per frame, the AUROC of age + sex alone (DEMOGRAPHICS), cross-fitted on the same folds and
-the same paired stays with the frame's classifier (logistic regression for the answer): what any model should beat.
-`auroc_over_demographics` = AUROC(reference) − demographic AUROC. Donors share the recipient's age group and sex, so
-the perturbations leave the demographic baseline unchanged.
-
-The analysis only READS the store (ModelData): extra records there (other strategies, prompt variants, a later dose
-run) are ignored. Every row carries `dose` (100 = the whole modality swapped); a later dose-response run adds rows.
-
-Every table carries `benchmark`; the per-modality table also `expected_auroc_only` (AUROC of the benchmark's
-single-modality probe of m), so the best single modality and both late fusions sit next to the early fusion.
-
-    arm_configs -> ModelData -> shared_cohort -> analyse -> frame -> (model_scores, benchmark_scores) -> metrics
+    arm_configs, ModelData, shared_cohort   the stored records of each arm; one model's data; the stays all models share
+    Readout, crossfit, probe_estimator      what is scored, and how each probe is fitted and cross-fitted on the folds
+    analyse(data, stays, readouts)          every frame of one model -> Result (tables and per-stay scores)
 """
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -119,7 +47,9 @@ ENCODER_READOUT = {
     'opentslm-sp-3b': 'ECG projector mean', 'opentslm-flamingo': 'series media mean',
     'opentslm-flamingo-gemma': 'series media mean', 'opentslm-flamingo-3b': 'series media mean',
     'chatts-8b': 'ECG series encoder mean', 'gemma3-4b': 'signal projector mean',
-    'llama3.2-vision-11b': 'signal projector mean', 'llava-med': 'CXR projector mean'}
+    'llama3.2-vision-11b': 'signal projector mean', 'llava-med': 'CXR projector mean',
+    'qwen2.5-vl-7b': 'signal projector mean', 'qwen3-vl-8b': 'signal projector mean',
+    'internvl3-8b': 'signal projector mean'}
 
 
 # ── arms: which stored records each arm reads ───────────────────────────────
@@ -778,7 +708,7 @@ class Evidence:
         return out
 
 
-def analyse(data: ModelData, stays: Dict[str, set] = None, readouts=None, pca_dim: int = 512,
+def analyse(data: ModelData, stays: Dict[str, set] = None, readouts=None, pca_dim: int = 0,
             benchmarks: Sequence[str] = BENCHMARKS, classifiers: Sequence[str] = None) -> Result:
     """Every frame of one model: its answer, and every vector readout x classifier (probe.default_classifiers),
     each against every benchmark (BENCHMARKS). readouts: names or keys to keep (default: all); classifiers: names to

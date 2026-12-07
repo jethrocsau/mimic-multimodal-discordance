@@ -1,32 +1,25 @@
-"""Audit -> held-out (Figure 3): does a model's discordance sensitivity (DS) to a misleading note, measured on training
-data only, predict its AUROC on unseen patients whose note (or signal) is misleading?
+"""Audit vs held-out performance (Figure 3): does a model's weight on the first modality, measured on training folds
+only, predict how it does on unseen patients whose real inputs conflict? For a two-modality set with modalities first
+and second (common.pair: the note first when the set has one), each outer fold refits every probe inside the other
+folds (nested cross-fitting). On those training folds the late fusions w * first-only + (1 - w) * second-only trace a
+DS curve under a swap of the first modality; the curves and the model's DS are averaged over folds and read as the
+model's weight w-hat (common.read_w), and its excess over 0.5 (balanced) or over the stacked late fusion's weight on
+the same curve (weighted). A weight is read only when the curve's DS at w = 0, 0.5 and 1 rises in every fold. The
+held-out fold is split, using first-only and second-only calls from the set's other models, into patients whose first
+modality is misleading, whose second is, or whose calls agree (a negative control), and the model's held-out AUROC in
+each is compared with the excess weight by Spearman correlation, overall, within each set, with each model left out
+and per fold. Two checks without the groups' selection on the outcome (Figure S4): the model's AUROC minus that of its
+own late fusion in each group, and the first modality's share of a least-squares fit of the model's held-out
+log-odds on its first-only and second-only log-odds over all held-out patients with their real inputs.
 
-DS = (AUROC with the patients' own notes - mean AUROC with an opposite-outcome donor's note swapped in)
-     / (AUROC with their own notes - 0.5): the share of the model's above-chance AUROC that a wrong note destroys
-     (> 1: the wrong note flips the model below chance).
-
-For each outer fold k of the tier's 5 folds (L3):
-  audit (folds != k)  every probe is refitted by cross-fitting INSIDE the audit folds only (fit on 3, score the 4th):
-      joint probe   on the model's hidden state for `state`, fitted on the reference inputs; scores them and the
-                    swapped-note inputs -> the audit DS
-      note probe    on the prompt state of the note-only input (the stay's own and its donors')
-      signal probe  on the model's pre-fusion encoder vector of the signal-only input
-    The unimodal probes define the held-out subgroups (below) and the references of the excess DS (the equal-weight
-    late fusion and the note-only probe, common.position); they do not depend on the state and are reused across
-    states.
-  test (fold k, the patients' own inputs, no swaps): the saved cross-fitted scores of the discordance analysis,
-      whose probes were fitted on exactly the audit folds. Yardstick, leave-one-model-out: the note-only and
-      signal-only log-odds averaged over the set's OTHER models, each turned into a yes/no call at its Youden cut-off
-      (from the same consensus of those models' nested audit scores). Note misleading = the two calls disagree and
-      the note's is wrong; signal misleading = they disagree and the signal's is wrong.
-  y: AUROC of the model's early fusion on all fold-k patients, on the note-misleading ones, on the signal-misleading
-     ones. Predictions are pooled over the 5 folds (each patient tested once); 95% intervals by outcome-stratified
-     stay bootstrap; x intervals are the range over folds.
-
-    nested(zoo, model, modset, state, stays)   the nested audit scores (cached: <zoo>/audit_cache/<state>/)
-    evaluate(cfg, zoo, modset, state)          per model and per fold: audit DS and held-out AUROCs
-    chart(t, cons, state)                      the figure (a all, b note misleading, c signal misleading)
-    report(cfg, zoo, modsets, out, state)      -> <out>/audit.csv, audit_folds.csv, fig3_audit.png (`mmd audit`)
+    nested(cfg, zoo, model, modset, state, stays)   the nested scores (cached in <zoo>/audit_cache/...)
+    evaluate(cfg, modset, state)                    per model and fold: weights, curves and held-out AUROCs
+    stats(t, pf)                                    Spearman correlations of each excess with each held-out measure
+    chart(t, st, baseline)                          Figure 3: one panel per patient group
+    chart_selection(t, st, baseline)                Figure S4: early minus late fusion per group; the real-input share
+    report(cfg, modsets, out, state)                -> audit.csv, audit_folds.csv, audit_curves.csv, audit_stats.csv,
+                                                       fig3a_balanced.png, fig3b_weighted.png, figS4_selection.png
+                                                       (`mmd audit`)
 """
 import time
 from typing import Iterable, Optional
@@ -38,14 +31,13 @@ from scipy.stats import spearmanr
 from sklearn.metrics import roc_auc_score, roc_curve
 
 from .. import fsio
-from ..modsets import NOTE
 from . import discordance as DC
-from .common import LR, ORDER, SET_COLOUR, SET_LABEL, STATES, Saved, auroc_ci, ds, label, models as set_models, position, style
+from .common import (LR, STATES, Saved, auroc_ci, boot_index, ds, fusion_curve, identifiable, label, mod_name,
+                     models as set_models, paired_ci, pair, place_labels, free_corner, read_w, regression_share,
+                     set_colour, set_label, stacked, style, tier_folds, w_grid)
 from .probe import default_classifiers
 
-LEVEL = 'L3'
-N_BOOT = 1000
-UNIMODAL = ['note', 'signal', 'note_donor']
+UNIMODAL = ['note', 'signal', 'note_donor']      # cache columns: first-only, second-only, the donor's first-only
 
 
 def log(*a):
@@ -53,26 +45,30 @@ def log(*a):
 
 
 def cache_dir(cfg, state: str) -> str:
-    return f'{cfg.zoo_dir()}/audit_cache/{state}'
+    """<zoo>/audit_cache/[<late fusion>/]<state>[_pca<width>]: the late fusion when it is not prefusion, and the
+    probes' PCA width when they use one, so caches of other settings are never read."""
+    late = getattr(cfg, 'late_fusion', 'prefusion')
+    pca = f'_pca{cfg.pca_dim}' if getattr(cfg, 'pca_dim', 0) else ''
+    return f'{cfg.zoo_dir()}/audit_cache/{"" if late == "prefusion" else late + "/"}{state}{pca}'
 
 
 def cache_path(cfg, model: str, modset: str, state: str) -> str:
     return f'{cache_dir(cfg, state)}/{modset}__{model}.parquet'
 
 
-def cohort_stays(cfg, modset: str, level: str = LEVEL) -> set:
+def cohort_stays(cfg, modset: str, level: str = 'L3') -> set:
     c = fsio.read_parquet(f'{cfg.zoo_dir()}/discordance_cohort_{modset}.parquet')
     return set(c[c.level_id == level].stay_id)
 
 
-def nested(zoo, model: str, modset: str, state: str, stays: set, level: str = LEVEL) -> pd.DataFrame:
-    """Per outer fold, the inner-cross-fitted log-odds on the audit folds: one row per (outer, stay, draw of the note
-    swap) with y, joint, joint_cf, note, signal, note_donor. Cached; computed when missing (the unimodal columns are
-    taken from the other state's cache when it has this model)."""
-    cfg = zoo.cfg
+def nested(cfg, zoo, model: str, modset: str, state: str, stays: set, level: str = 'L3') -> pd.DataFrame:
+    """Per outer fold, the inner-cross-fitted log-odds on the training folds: one row per (outer, stay, draw of the
+    first modality's swap) with y, joint, joint_cf and UNIMODAL. Cached under `cfg`'s results; computed from `zoo`'s
+    stored runs when missing (the unimodal columns are taken from another state's cache when it has this model)."""
     path = cache_path(cfg, model, modset, state)
     if not fsio.exists(path):
-        other = [cache_path(cfg, model, modset, s) for s in STATES if s != state]
+        other = ([cache_path(cfg, model, modset, s) for s in STATES if s != state]   # prefusion: state-free probes
+                 if getattr(cfg, 'late_fusion', 'prefusion') == 'prefusion' else [])
         _compute(zoo, model, modset, state, stays, level, next((p for p in other if fsio.exists(p)), None), path)
     return fsio.read_parquet(path)
 
@@ -82,16 +78,20 @@ def _compute(zoo, model, modset, state, stays, level, reuse, path):
     d = zoo.discordance_data(model, modset, [level])
     tier = d.tiers[level]
     arms = d.arms[d.arms.stay_id.isin(stays)]
-    sig = d.signals[0]
+    first, second = pair(d.modset.mods)
     ref = arms[arms.arm == 'reference'].set_index('stay_id').record
-    on = arms[(arms.arm == 'only') & (arms['mod'] == NOTE)].set_index('stay_id').record
-    os_ = arms[(arms.arm == 'only') & (arms['mod'] == sig)].set_index('stay_id').record
-    cf = arms[(arms.arm == 'counterfactual') & (arms['mod'] == NOTE)][['stay_id', 'draw', 'record', 'donor_only']]
+    on = arms[(arms.arm == 'only') & (arms['mod'] == first)].set_index('stay_id').record
+    os_ = arms[(arms.arm == 'only') & (arms['mod'] == second)].set_index('stay_id').record
+    cf = arms[(arms.arm == 'counterfactual') & (arms['mod'] == first)][['stay_id', 'draw', 'record', 'donor_only']]
     spec = None if state == 'output' else next(s for s in d.adapter.readouts if s.name in STATES[state])
-    jrec = sorted(set(ref) | set(cf.record))
-    log(f'{model}: loading the {state} state for {len(jrec):,} records' + ('' if reuse else ' + note-only states + encoder'))
+    own = getattr(zoo.cfg, 'late_fusion', 'prefusion') == 'own'    # the single-modality probes read the same state
+    jrec = sorted(set(ref) | set(cf.record) | ((set(on) | set(cf.donor_only.dropna()) | set(os_)) if own else set()))
+    log(f'{model}: loading the {state} state for {len(jrec):,} records'
+        + ('' if reuse or own else ' + note-only states + encoder'))
     Xj = d.answer if state == 'output' else d.readout(spec, jrec)
-    if not reuse:
+    if own:
+        Xn = Xs = Xj
+    elif not reuse:
         Xn = d.readout(d.prompt_spec, sorted(set(on) | set(cf.donor_only.dropna())))
         Xs = d.encoder(sorted(set(os_)))
     log(f'{model}: loaded in {(time.time() - t0) / 60:.1f} min')
@@ -132,182 +132,353 @@ def youden(y, s) -> float:
     return th[np.argmax(t - f)]
 
 
-def evaluate(cfg, zoo, modset: str, state: str, models=None, n_boot: int = N_BOOT, level: str = LEVEL) -> tuple:
-    """(per model, per fold, consensus) for one set whose models are all cached."""
+GROUPS = ('all', 'misleading', 'sig_misleading', 'agree')     # held-out patient groups (audit.csv auroc_<group>):
+                                                                # all; the first modality misleading; the second; agree
+BASELINES = ('balanced', 'weighted')
+LATE = {'balanced': 'bench', 'weighted': 'wbench'}             # the late fusion each baseline compares the model with
+
+
+def evaluate(cfg, modset: str, state: str, models=None, n_boot: int = 1000, level: str = 'L3',
+             w_step: float = .05) -> tuple:
+    """(per model, per fold, curves) for one set whose models are all cached. Per outer fold: the late-fusion curve,
+    the model's and the stacked late fusion's DS and the weights read from them on the training folds; the held-out
+    AUROC in each patient group. Per model: the curves and DS averaged over folds and read once, the range of the
+    per-fold w-hat, the held-out AUROCs pooled over folds with 95% bootstrap intervals, the model's AUROC minus that
+    of each late fusion in each group (gap_<baseline>_<group>, paired bootstrap) and the first modality's
+    regression share on the real held-out inputs (first_share_real)."""
+    ws = w_grid(w_step)
     models = set_models(modset, models, cfg)
     nest = {m: fsio.read_parquet(cache_path(cfg, m, modset, state)) for m in models}
-    tier = DC.Tier.of(zoo.manifest(modset).cohorts[level])
     saved = {m: Saved(cfg, m, modset, state, level) for m in models}
     common = sorted(set.intersection(*[set(s.stays) for s in saved.values()]))
-    folds = tier.folds.loc[common]
-    S = {m: {k: s.series(k) for k in ('joint', 'note', 'signal')} for m, s in saved.items()}
-    per_fold, pooled = [], {m: {k: [] for k in ('y', 's', 'mn', 'ms')} for m in models}
-    cons_y, cons_s = [], []
+    fold_of = tier_folds(cfg, modset, level)
+    folds = fold_of.loc[common]
+    labels = saved[models[0]].series('y')
+    S = {m: {k: s.series(k) for k in ('joint', 'first_only', 'second_only', 'bench', 'wbench')}
+         for m, s in saved.items()}
+    keep = ('y', 's', 'bench', 'wbench', 'first_only', 'second_only', 'misleading', 'sig_misleading', 'agree')
+    per_fold, curves, pooled = [], [], {m: {k: [] for k in keep} for m in models}
     for k in sorted(folds.unique()):
         aud = {m: nest[m][nest[m].outer == k] for m in models}
         A = sorted(set.intersection(*[set(a.stay_id) for a in aud.values()]))
         base = {m: a.drop_duplicates('stay_id').set_index('stay_id').loc[A] for m, a in aud.items()}
         yA = base[models[0]].y.to_numpy()
         T = folds.index[folds.to_numpy() == k]
-        yT = tier.labels.loc[T].to_numpy().astype(int)
+        yT = labels.loc[T].to_numpy().astype(int)
         avg = lambda ms_, key, idx: np.mean([S[o][key].loc[idx].to_numpy() for o in ms_], axis=0)
-        cons_y.append(yT)
-        cons_s.append((avg(models, 'note', T) + avg(models, 'signal', T)) / 2)
         for m in models:
             others = [o for o in models if o != m]
-            pn = avg(others, 'note', T) > youden(yA, np.mean([base[o].note.to_numpy() for o in others], axis=0))
-            ps = avg(others, 'signal', T) > youden(yA, np.mean([base[o].signal.to_numpy() for o in others], axis=0))
+            # the other models' first-only and second-only calls, at Youden cut-offs from the training folds
+            pa = avg(others, 'first_only', T) > youden(yA, np.mean([base[o].note.to_numpy() for o in others], axis=0))
+            pb = avg(others, 'second_only', T) > youden(yA, np.mean([base[o].signal.to_numpy() for o in others], axis=0))
             truth = yT.astype(bool)
-            mis_note, mis_sig = (pn != ps) & (pn != truth), (pn != ps) & (ps != truth)
+            mask = dict(all=np.ones(len(yT), bool), misleading=(pa != pb) & (pa != truth),
+                        sig_misleading=(pa != pb) & (pb != truth), agree=pa == pb)
             a, b = aud[m], base[m]
             piv = lambda col: a.pivot_table(index='stay_id', columns='draw', values=col).loc[A].to_numpy()
-            j_cf = piv('joint_cf')
-            sgn, nte, nd = b.signal.to_numpy(), b.note.to_numpy(), piv('note_donor')
-            d_m = ds(yA, b.joint.to_numpy(), j_cf)                       # the model
-            d_lf = ds(yA, (sgn + nte) / 2, (sgn[:, None] + nd) / 2)      # equal-weight late fusion
-            d_only = ds(yA, nte, nd)                                     # the note-only probe
+            fa, fb, da = b.note.to_numpy(), b.signal.to_numpy(), piv('note_donor')
+            curve = fusion_curve(yA, fa, fb, ws, a_cf=da)
+            d_m = ds(yA, b.joint.to_numpy(), piv('joint_cf'))
+            wl, (wl_cf,), _ = stacked(yA, fold_of.loc[A].to_numpy(), np.column_stack([fa, fb]),
+                                      np.stack([da, np.repeat(fb[:, None], da.shape[1], 1)], -1))
+            d_st = ds(yA, wl, wl_cf)
+            wh, wst = read_w(ws, curve, d_m), read_w(ws, curve, d_st)
+            curves += [dict(modset=modset, model=m, fold=k, w=w, ds=d) for w, d in zip(ws, curve)]
             sc = S[m]['joint'].loc[T].to_numpy()
-            sub = lambda mask: roc_auc_score(yT[mask], sc[mask]) if len(set(yT[mask])) == 2 else np.nan
-            per_fold.append(dict(modset=modset, model=m, label=label(m), fold=k,
-                                 ds=d_m, ds_lf=d_lf, ds_only=d_only, excess=position(d_m, d_lf, d_only),
-                                 n_test=len(T), n_misleading=int(mis_note.sum()), n_sig_misleading=int(mis_sig.sum()),
-                                 auroc_all=roc_auc_score(yT, sc), auroc_misleading=sub(mis_note),
-                                 auroc_sig_misleading=sub(mis_sig)))
+            sub = lambda g: roc_auc_score(yT[mask[g]], sc[mask[g]]) if len(set(yT[mask[g]])) == 2 else np.nan
+            per_fold.append(dict(modset=modset, model=m, label=label(m), fold=k, ds=d_m, ds_stack=d_st,
+                                 identifiable=identifiable(ws, curve), w_hat=wh, w_stack=wst,
+                                 excess_balanced=wh - .5, excess_weighted=wh - wst, n_test=len(T),
+                                 **{f'n_{g}': int(mask[g].sum()) for g in GROUPS if g != 'all'},
+                                 **{f'auroc_{g}': sub(g) for g in GROUPS}))
             p = pooled[m]
-            p['y'].append(yT); p['s'].append(sc); p['mn'].append(mis_note); p['ms'].append(mis_sig)
-    pf = pd.DataFrame(per_fold)
+            p['y'].append(yT)
+            p['s'].append(sc)
+            for key in ('bench', 'wbench', 'first_only', 'second_only'):
+                p[key].append(S[m][key].loc[T].to_numpy())
+            for g in GROUPS[1:]:
+                p[g].append(mask[g])
+    pf, cv = pd.DataFrame(per_fold), pd.DataFrame(curves)
     rows = []
     for m in models:
-        p = {k: np.concatenate(v) for k, v in pooled[m].items()}
         f = pf[pf.model == m]
+        c = cv[cv.model == m].groupby('w').ds.mean()
+        ok = bool(f.identifiable.all())
+        na = lambda v: float(v) if ok else np.nan
+        wh, wst = read_w(c.index, c.to_numpy(), f.ds.mean()), read_w(c.index, c.to_numpy(), f.ds_stack.mean())
+        r = dict(modset=modset, model=m, label=label(m), state=state, readout=saved[m].readout, level_id=level,
+                 first=saved[m].first, second=saved[m].second, n_folds=len(f), identifiable=ok, ds=f.ds.mean(),
+                 ds_stack=f.ds_stack.mean(), w_hat=na(wh), w_hat_min=na(f.w_hat.min()), w_hat_max=na(f.w_hat.max()),
+                 w_stack=na(wst), excess_balanced=na(wh - .5), excess_weighted=na(wh - wst))
+        p = {k: np.concatenate(v) for k, v in pooled[m].items()}
         y, s = p['y'], p['s']
-        r = dict(modset=modset, model=m, label=label(m), state=state, level_id=level,
-                 ds=f.ds.mean(), ds_min=f.ds.min(), ds_max=f.ds.max(),
-                 excess=f.excess.mean(), excess_min=f.excess.min(), excess_max=f.excess.max())
-        for name, mask in (('all', np.ones(len(y), bool)), ('misleading', p['mn']), ('sig_misleading', p['ms'])):
-            a_, lo, hi = auroc_ci(y[mask], s[mask], n_boot)
-            r.update({f'auroc_{name}': a_, f'auroc_{name}_lo': lo, f'auroc_{name}_hi': hi,
-                      f'n_{name}': int(mask.sum()), f'deaths_{name}': int(y[mask].sum())})
+        for g in GROUPS:
+            msk = np.ones(len(y), bool) if g == 'all' else p[g]
+            a_, lo, hi = auroc_ci(y[msk], s[msk], n_boot)
+            r.update({f'auroc_{g}': a_, f'auroc_{g}_lo': lo, f'auroc_{g}_hi': hi, f'n_{g}': int(msk.sum()),
+                      f'deaths_{g}': int(y[msk].sum())})
+            idx = boot_index(y[msk], n_boot)
+            for b in BASELINES:
+                late = p[LATE[b]][msk]
+                gap, glo, ghi = paired_ci(y[msk], s[msk], late, idx)
+                r.update({f'auroc_late_{b}_{g}': roc_auc_score(y[msk], late), f'gap_{b}_{g}': gap,
+                          f'gap_{b}_{g}_lo': glo, f'gap_{b}_{g}_hi': ghi})
+        fa, fb = p['first_only'], p['second_only']
+        sh = [regression_share(s[i], fa[i], fb[i]) for i in boot_index(y, n_boot)]
+        r.update(first_share_real=regression_share(s, fa, fb), first_share_real_lo=np.percentile(sh, 2.5),
+                 first_share_real_hi=np.percentile(sh, 97.5))
         rows.append(r)
-    cy, cs = np.concatenate(cons_y), np.concatenate(cons_s)
-    cons = dict(modset=modset, consensus_late_fusion_auroc=roc_auc_score(cy, cs), n=len(cy))
-    return pd.DataFrame(rows), pf, cons
+    return pd.DataFrame(rows), pf, cv
 
 
-def _rho(x, y) -> str:
-    return f'{spearmanr(x, y).statistic:+.2f}' if len(x) > 2 else 'n/a'
+def _spear(x, y) -> tuple:
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    ok = np.isfinite(x) & np.isfinite(y)
+    if ok.sum() < 3:
+        return np.nan, np.nan
+    r = spearmanr(x[ok], y[ok])
+    return float(r.statistic), float(r.pvalue)
 
 
-XS = {'ds': dict(ref=1, label='audit: discordance sensitivity to a misleading note\n(swapped notes, training folds only; '
-                                '> 1: flipped below chance)',
-                  note='DS = (AUROC with own notes − AUROC with an opposite-outcome patient\'s note) / (AUROC with own '
-                       'notes − 0.5).'),
-      'excess': dict(ref=0, label='audit: excess discordance sensitivity to a misleading note\n(training folds only; 0 balanced '
-                                  'late fusion, +1 as note-led as the note alone)',
-                     note='Excess DS: the model\'s DS placed between a model that ignores the note (−1), the equal-weight late '
-                          'fusion of its own note-only and signal-only probes (0) and the note-only probe (+1).')}
+def held_out(baseline: str) -> list:
+    """The held-out measures each excess weight is correlated with: the AUROC in each patient group (Figure 3), the
+    model's AUROC minus its late fusion's in each group and the real-input share (Figure S4)."""
+    return ([f'auroc_{g}' for g in GROUPS[1:]] + [f'gap_{baseline}_{g}' for g in GROUPS[1:]]
+            + ['first_share_real'])
 
 
-PANELS = 'abc'
+def stats(t: pd.DataFrame, pf: pd.DataFrame) -> pd.DataFrame:
+    """Spearman correlation of each excess weight with each held-out measure, over the identifiable models: overall,
+    within each set, with each model left out (range), and per fold (mean, and how many folds share its sign; for
+    the group AUROCs, which are also computed per fold)."""
+    k = t[t.identifiable.astype(bool)].reset_index(drop=True)
+    f = pf[pf.model.isin(k.model)]
+    out = []
+    for b in BASELINES:
+        x = f'excess_{b}'
+        for y in held_out(b):
+            rho, p = _spear(k[x], k[y])
+            loo = [_spear(k[x].drop(i), k[y].drop(i))[0] for i in k.index]
+            fr = np.array([_spear(ff[x], ff[y])[0] for _, ff in f.groupby('fold')]) if y in f else np.array([])
+            fr = fr[np.isfinite(fr)]
+            row = dict(baseline=b, x=x, y=y, rho=rho, p=p, n=len(k), rho_loo_min=np.nanmin(loo),
+                       rho_loo_max=np.nanmax(loo), rho_fold_mean=fr.mean() if len(fr) else np.nan,
+                       folds_same_sign=int(np.sum(np.sign(fr) == np.sign(fr.mean()))) if len(fr) else 0,
+                       n_folds=len(fr))
+            row.update({f'rho_{ms}': _spear(s[x], s[y])[0] for ms, s in k.groupby('modset', sort=False)})
+            out.append(row)
+    return pd.DataFrame(out)
 
 
-def chart(t: pd.DataFrame, cons: list, state: str = '', level: str = LEVEL, x: str = 'ds', only: Optional[str] = None):
-    """x: the training-fold DS (x='ds') or excess DS (x='excess') in every panel; y: held-out AUROC on all patients (a),
-    note-misleading (b) and signal-misleading (c) patients; `only` ('a', 'b' or 'c'): that panel alone. A dashed
-    least-squares line in b and c (illustration only; the test is Spearman)."""
-    panels = [('auroc_all', 'AUROC, all held-out patients', 'a  All unseen patients'),
-              ('auroc_misleading', 'AUROC, held-out patients whose note is misleading',
-               'b  Note misleading (note wrong, signal right)'),
-              ('auroc_sig_misleading', 'AUROC, held-out patients whose signal is misleading',
-               'c  Signal misleading (signal wrong, note right)')]
-    sets = [ms for ms in ORDER if ms in set(t.modset)] + sorted(set(t.modset) - set(ORDER))   # ECG first, as Figures 1, 2
-    t = t.assign(_o=t.modset.map(sets.index)).sort_values('_o', kind='stable').drop(columns='_o')
-    t = t.assign(xv=t[x], xlo=t[f'{x}_min'], xhi=t[f'{x}_max'])
-    xspan = t.xhi.max() - t.xlo.min()
-    if only:
-        panels = [panels[PANELS.index(only)]]
-    fig, axes = plt.subplots(1, len(panels), figsize=(6.6 * len(panels) - .8 * (len(panels) > 1), 6.2 if only else 5.8),
-                             squeeze=False)
-    for ax, (col, ylab, title) in zip(axes[0], panels):
-        span = t[col + '_hi'].max() - min(t[col + '_lo'].min(), .5)
-        placed = []                                      # greedy label placement: nudge a label down until it clears
-        for r in t.sort_values(col, ascending=False).itertuples():
-            yv = getattr(r, col)
-            ax.errorbar(r.xv, yv, xerr=[[r.xv - r.xlo], [r.xhi - r.xv]],
-                        yerr=[[yv - getattr(r, col + '_lo')], [getattr(r, col + '_hi') - yv]], fmt='o',
-                        color=SET_COLOUR.get(r.modset, 'grey'), mec='k', ms=9, capsize=2, lw=1)
-            ly = yv + .02 * span
-            while any(abs(r.xv - px) < .3 * xspan and abs(ly - py) < .06 * span for px, py in placed):
-                ly -= .03 * span
-            placed.append((r.xv, ly))
-            moved = abs(ly - yv - .02 * span) > 1e-9
-            ax.annotate(r.label, (r.xv, yv), xytext=(r.xv + .025 * xspan, ly),
-                        textcoords='data', fontsize=7, va='bottom',
-                        arrowprops=dict(arrowstyle='-', color='#bbbbbb', lw=.6) if moved else None)
-        if col != 'auroc_all':
-            b1, b0 = np.polyfit(t.xv, t[col], 1)
-            xs = np.linspace(t.xv.min() - .05, t.xv.max() + .05, 2)
-            ax.plot(xs, b0 + b1 * xs, color='#888888', ls='--', lw=1.2, zorder=0)
-            ax.text(.98, .9, 'dashed: least-squares line (illustration only)', transform=ax.transAxes, fontsize=7.5,
-                    color='#888888', ha='right', va='top')
-        if len(t) > 2:
-            rr = spearmanr(t.xv, t[col])
-            ax.text(.98, .98, f'Spearman ρ = {rr.statistic:+.2f} (p = {rr.pvalue:.3f}, {len(t)} models)',
-                    transform=ax.transAxes, ha='right', va='top', fontsize=8.5)
-        ax.set_ylim(min(t[col + '_lo'].min(), .5) - .03 * span, t[col + '_hi'].max() + .2 * span)   # room for the text
-        ax.axhline(.5, color='grey', ls=':', lw=.8)
-        ax.axvline(XS[x]['ref'], color='grey', ls=':', lw=.8)
-        ax.set_xlabel(XS[x]['label'])
-        ax.set_ylabel(ylab)
-        style(ax, title, fontsize=10.5)
-    h = [plt.Line2D([], [], marker='o', ls='', color=SET_COLOUR[ms], mec='k', ms=8) for ms in sets if ms in SET_COLOUR]
-    fig.legend(h, [SET_LABEL[ms] for ms in sets if ms in SET_COLOUR], loc='upper center', ncol=len(h), frameon=False,
-               fontsize=9 if only else 10)
-    ctxt = '; '.join(f"{SET_LABEL.get(c['modset'], c['modset'])} consensus late fusion AUROC "
-                     f"{c['consensus_late_fusion_auroc']:.3f}" for c in cons)
-    fig.text(.5, .005, f'{level}{", " + state + " state" if state else ""}, 1-year mortality. {XS[x]["note"]} 5 folds: audit (x) on the other 4 folds '
-                       'with probes refitted there only; test (y) on the held-out fold, no swaps; predictions pooled over folds. '
-                       'Misleading: leave-one-model-out consensus note-only and signal-only yes/no calls (Youden cut-offs from the '
-                       "audit folds) disagree and the note's (b) or the signal's (c) is wrong. 95% intervals: stay bootstrap (y), "
-                       f'range over folds (x). Patients per model and subgroup: audit.csv. {ctxt}.', ha='center', fontsize=6 if only else 6.6, color='grey', wrap=True)
-    fig.tight_layout(rect=(0, .17 if only else .08, 1, .93))
+# label offsets (points, alignment) for the default models where the default (above right) would overlap
+LABEL_AT = {('misleading', 'gemma3-4b'): (-6, 7, 'right'), ('misleading', 'llava-med'): (6, 7, 'left'),
+            ('misleading', 'opentslm-flamingo'): (-6, -13, 'right'),
+            ('misleading', 'opentslm-flamingo-gemma'): (6, -13, 'left'),
+            ('sig_misleading', 'llama3.2-vision-11b'): (0, -17, 'center'),
+            ('sig_misleading', 'gemma3-4b'): (6, -13, 'left'), ('sig_misleading', 'llava-med'): (6, -13, 'left'),
+            ('sig_misleading', 'opentslm-flamingo'): (-6, -13, 'right'),
+            ('sig_misleading', 'opentslm-flamingo-gemma'): (6, -13, 'left'),
+            ('agree', 'opentslm-flamingo'): (-8, 6, 'right'), ('agree', 'llama3.2-vision-11b'): (0, -17, 'center'),
+            ('agree', 'gemma3-4b'): (0, -17, 'center'), ('agree', 'opentslm-flamingo-gemma'): (6, -13, 'left')}
+STATS_AT = {'misleading': (.98, .97, 'top')}           # where each panel's statistics go; default bottom right
+
+
+def _stats_text(s) -> str:
+    txt = (f'ρ = {s.rho:+.2f}  (p = {s.p:.3f}, {int(s.n)} models)\n'
+           f'leave one model out: {s.rho_loo_min:+.2f} to {s.rho_loo_max:+.2f}')
+    if int(s.n_folds):
+        txt += f'\nper fold: {s.rho_fold_mean:+.2f}  ({int(s.folds_same_sign)}/{int(s.n_folds)} same sign)'
+    return txt
+
+
+def _stats_box(ax, s, at):
+    ax.text(at[0], at[1], _stats_text(s), transform=ax.transAxes, ha='right', va=at[2], fontsize=7.5, color='#333333',
+            bbox=dict(boxstyle='round,pad=.3', fc='white', ec='#dddddd'))
+
+
+def _panel(ax, t, x, y, s, xlim, sets, place=None, at=(.98, .03, 'bottom')):
+    """One scatter of x (bars: range of w-hat over folds) against y (bars: its 95% interval) for the identifiable
+    models, the others open at the right edge, a dashed least-squares line (illustration; the test is Spearman) and
+    the statistics row s at `at`. place: label offsets per model (default offset for the others); None leaves the
+    labels and the statistics to the caller (_finish). -> the identifiable models."""
+    k, u = t[t.identifiable.astype(bool)], t[~t.identifiable.astype(bool)]
+    for _, r in k.iterrows():
+        ax.errorbar(r[x], r[y], xerr=[[r.w_hat - r.w_hat_min], [r.w_hat_max - r.w_hat]],
+                    yerr=[[r[y] - r[f'{y}_lo']], [r[f'{y}_hi'] - r[y]]], fmt='o', ms=9,
+                    color=set_colour(r.modset, sets), mec='k', mew=.9, capsize=2, elinewidth=1, zorder=3)
+        if place is not None:
+            dx, dy, ha = place.get(r.model, (6, 5, 'left'))
+            ax.annotate(r.label, (r[x], r[y]), xytext=(dx, dy), textcoords='offset points', fontsize=7, ha=ha)
+    for _, r in u.iterrows():
+        ax.plot(xlim[1] - .17, r[y], 'o', ms=9, mfc='white', mec=set_colour(r.modset, sets), mew=1.6, zorder=3)
+        ax.annotate(f'{r.label}\n(not identifiable)', (xlim[1] - .17, r[y]), xytext=(9, 0), textcoords='offset points',
+                    fontsize=6.5, ha='left', va='center', color='#6b6b6b')
+    if len(k) > 1:
+        c = np.polyfit(k[x], k[y], 1)
+        xs = np.linspace(k[x].min(), k[x].max(), 2)
+        ax.plot(xs, np.polyval(c, xs), '--', color='grey', lw=1.1, zorder=1)
+    if place is not None:
+        _stats_box(ax, s, at)
+    ax.axvline(0, color='#bbbbbb', lw=.8, ls=':')
+    ax.set_xlim(*xlim)
+    ax.tick_params(labelsize=8)
+    return k
+
+
+def _finish(panels, x):
+    """For each (axes, identifiable models, y, statistics row) after the layout: the statistics in the emptier
+    right-hand corner, then the model labels clear of the points and of each other."""
+    for ax, k, y, s in panels:
+        _stats_box(ax, s, free_corner(ax, k[x], k[y]))
+        place_labels(ax, k[x].to_numpy(), k[y].to_numpy(), k.label)
+
+
+def _xlim(t, x) -> tuple:
+    k = t[t.identifiable.astype(bool)]
+    lo = (k[x] - (k.w_hat - k.w_hat_min)).min() - .04
+    hi = (k[x] + (k.w_hat_max - k.w_hat)).max() + .04
+    return min(-.25, lo), max(.4, hi) + .3
+
+
+def _names(t) -> tuple:
+    return mod_name(t['first'].iloc[0]), ' / '.join(dict.fromkeys(mod_name(m) for m in t['second']))
+
+
+def _xlabel(t, baseline: str) -> str:
+    n = _names(t)[0]
+    return {'balanced': f'excess {n} weight, ŵ − 0.5, from training folds\n(0 = an equal-weight late fusion)',
+            'weighted': f'excess {n} weight, ŵ − weighted baseline, from training folds\n(0 = the stacked late fusion)'
+            }[baseline]
+
+
+def _groups(t) -> tuple:
+    n, signals = _names(t)
+    return (('misleading', f'the {n} is wrong, the {signals} right'),
+            ('sig_misleading', f'the {signals} is wrong, the {n} right'),
+            ('agree', 'both point the same way (control)'))
+
+
+def _caption(t, clf: str, extra: str = '') -> str:
+    k = t[t.identifiable.astype(bool)]
+    stays = ' and '.join(f'{int(g.n_all.iloc[0]):,} {set_label(ms)}' for ms, g in t.groupby('modset', sort=False))
+    probe = ("the model's own yes / no log-odds" if t.state.iloc[0] == 'output'
+             else f"{clf.lower()} on the model's {t.readout.iloc[0]}")
+    return (f'Tier {t.level_id.iloc[0]} cohort (MIMIC-IV cardiac ICU stays), 1-year mortality; {stays} stays. Probe: '
+            f'{probe}, {int(t.n_folds.iloc[0])}-fold cross-validation. x: from training folds only (bars: range over '
+            f'folds). y: held-out fold (bars: 95% bootstrap). {extra}ρ: Spearman, {len(k)} models. Open circle: not '
+            'identifiable.')
+
+
+def _legend(fig, sets):
+    hs = [plt.Line2D([], [], marker='o', ls='', ms=9, color=set_colour(ms, sets), mec='k', label=set_label(ms))
+          for ms in sets]
+    fig.legend(handles=hs, loc='upper center', ncol=len(hs), frameon=False, fontsize=10)
+
+
+def chart(t: pd.DataFrame, st: pd.DataFrame, baseline: str = 'balanced', clf: str = LR):
+    """Figure 3 for one baseline: x = the excess weight from training folds (bars: range over folds), y = the model's
+    held-out AUROC in patients whose first modality is misleading, whose second is, and whose calls agree
+    (bars: 95% bootstrap); a dashed least-squares line (illustration; the test is Spearman). Models whose weight is not
+    identifiable are drawn open at the right edge."""
+    sets = list(dict.fromkeys(t.modset))
+    x, xlim, groups = f'excess_{baseline}', _xlim(t, f'excess_{baseline}'), _groups(t)
+    ylo = min(t[f'auroc_{g}_lo'].min() for g, _ in groups) - .02
+    yhi = max(t[f'auroc_{g}_hi'].max() for g, _ in groups) + .02
+    fig, axes = plt.subplots(1, 3, figsize=(17, 5.6), sharey=True)
+    for j, (g, sub) in enumerate(groups):
+        ax, y = axes[j], f'auroc_{g}'
+        s = st[(st.baseline == baseline) & (st.y == y)].iloc[0]
+        _panel(ax, t, x, y, s, xlim, sets, {m: v for (gg, m), v in LABEL_AT.items() if gg == g},
+               STATS_AT.get(g, (.98, .03, 'bottom')))
+        ax.axhline(.5, color='#bbbbbb', lw=.8, ls=':')
+        ax.set_ylim(ylo, yhi)
+        ax.set_xlabel(_xlabel(t, baseline), fontsize=8.5)
+        ax.set_ylabel(f'AUROC on unseen patients where\n{sub}', fontsize=8.5)
+        ax.yaxis.set_tick_params(labelleft=True)
+        style(ax, 'abc'[j], fontweight='bold', fontsize=11)
+    _legend(fig, sets)
+    fig.text(.01, .004, _caption(t, clf), fontsize=7.5, color='grey', wrap=True)
+    fig.tight_layout(rect=(0, .06, 1, .94), w_pad=2)
     return fig
 
 
-def report(cfg, zoo, modsets: Iterable[str], out: str, state: str, compute: bool = True, models=None,
-           n_boot: int = N_BOOT) -> Optional[pd.DataFrame]:
-    """Compute what is not cached (unless not `compute`), then evaluate every set whose models are all cached
-    -> <out>/audit.csv, audit_folds.csv, and per x-axis (DS: fig3_audit, excess DS: fig3_audit_excess) the three
-    panels together (<name>.png) and one by one (<name>_a.png, _b, _c)."""
-    tabs, pfs, cons = [], [], []
+def chart_selection(t: pd.DataFrame, st: pd.DataFrame, baseline: str = 'balanced', clf: str = LR):
+    """Figure S4 for one baseline, the checks of Figure 3 without its selection on the outcome: a-c, the model's
+    held-out AUROC minus that of its own late fusion in each patient group (0 = the model does as well as its late
+    fusion there); d, the first modality's regression share on all held-out patients with their real inputs."""
+    sets = list(dict.fromkeys(t.modset))
+    x, xlim, groups = f'excess_{baseline}', _xlim(t, f'excess_{baseline}'), _groups(t)
+    n, signals = _names(t)
+    late = 'its equal-weight late fusion' if baseline == 'balanced' else 'its stacked late fusion'
+    ys = [f'gap_{baseline}_{g}' for g, _ in groups]
+    ylo = min(t[f'{y}_lo'].min() for y in ys) - .01
+    yhi = max(t[f'{y}_hi'].max() for y in ys) + .01
+    fig, axes = plt.subplots(1, 4, figsize=(22, 5.6))
+    panels = []
+    row = lambda y: st[(st.baseline == baseline) & (st.y == y)].iloc[0]
+    for j, (g, sub) in enumerate(groups):
+        ax, y = axes[j], ys[j]
+        panels.append((ax, _panel(ax, t, x, y, row(y), xlim, sets, place=None), y, row(y)))
+        ax.axhline(0, color='#bbbbbb', lw=.8, ls=':')
+        ax.set_ylim(ylo, yhi)
+        ax.set_xlabel(_xlabel(t, baseline), fontsize=8.5)
+        ax.set_ylabel(f'AUROC minus {late}, unseen patients\nwhere {sub}', fontsize=8.5)
+        style(ax, 'abc'[j], fontweight='bold', fontsize=11)
+    ax, y = axes[3], 'first_share_real'
+    panels.append((ax, _panel(ax, t, x, y, row(y), xlim, sets, place=None), y, row(y)))
+    ax.axhline(.5, color='#bbbbbb', lw=.8, ls=':')
+    ax.set_xlabel(_xlabel(t, baseline), fontsize=8.5)
+    ax.set_ylabel(f'{n} share of the model on all unseen patients,\nreal inputs (0.5 = equal-weight late fusion)',
+                  fontsize=8.5)
+    style(ax, 'd', fontweight='bold', fontsize=11)
+    _legend(fig, sets)
+    fig.text(.01, .004, _caption(t, clf, f'a-c: AUROC minus {late} on the same patients (bars: paired 95% bootstrap). '
+                                         f'd: {n} share = b_{n} / (b_{n} + b_{signals}) of a least-squares fit of the '
+                                         f'model\'s log-odds on its {n}-only and {signals}-only log-odds. '),
+             fontsize=7.5, color='grey', wrap=True)
+    fig.tight_layout(rect=(0, .07, 1, .94), w_pad=2)
+    _finish(panels, x)
+    return fig
+
+
+def report(cfg, modsets: Iterable[str], out: str, state: str, compute: bool = True, models=None, n_boot: int = 1000,
+           level: str = 'L3', w_step: float = .05) -> Optional[pd.DataFrame]:
+    """Compute the nested scores not yet cached (unless not `compute`; from each set's own cohort version,
+    cfg.cohort_of), then evaluate every set whose models are all cached -> <out>/audit.csv, audit_folds.csv,
+    audit_curves.csv, audit_stats.csv, fig3a_balanced.png, fig3b_weighted.png, figS4_selection.png."""
+    if getattr(cfg, 'probe_clf', LR) != LR:
+        raise ValueError(f'the audit refits logistic-regression probes; probe_clf is {cfg.probe_clf!r}')
+    tabs = []
     for ms in modsets:
         ms_models = set_models(ms, models, cfg)
-        if compute:
-            stays = cohort_stays(cfg, ms)
-            for m in ms_models:
-                log(f'── {ms} · {m}')
-                nested(zoo, m, ms, state, stays)
+        if not ms_models:
+            log(f'{ms}: no saved scores, skipped')
+            continue
         missing = [m for m in ms_models if not fsio.exists(cache_path(cfg, m, ms, state))]
+        if compute and missing:
+            from ..zoo import Zoo
+            zoo, stays = Zoo(cfg.cohort_of(ms)), cohort_stays(cfg, ms, level)
+            for m in missing:
+                log(f'── {ms} · {m}')
+                nested(cfg, zoo, m, ms, state, stays, level)
+            missing = []
         if missing:
             log(f'{ms}: not cached yet for {missing}, skipped')
             continue
-        t, pf, c = evaluate(cfg, zoo, ms, state, ms_models, n_boot)
-        tabs.append(t); pfs.append(pf); cons.append(c)
+        tabs.append(evaluate(cfg, ms, state, ms_models, n_boot, level, w_step))
     if not tabs:
         return None
-    t, pf = pd.concat(tabs, ignore_index=True), pd.concat(pfs, ignore_index=True)
-    fsio.write_csv(t, f'{out}/audit.csv')
-    fsio.write_csv(pf, f'{out}/audit_folds.csv')
-    for x, name in (('ds', 'fig3_audit'), ('excess', 'fig3_audit_excess')):
-        for only in (None, *PANELS):
-            fig = chart(t, cons, state, x=x, only=only)
-            print('saved', fsio.savefig(fig, f'{out}/{name}{"_" + only if only else ""}.png', dpi=170))
-            plt.close(fig)
-    for c in cons:
-        print(f"{c['modset']}: consensus late fusion AUROC on held-out patients {c['consensus_late_fusion_auroc']:.3f} (n = {c['n']:,})")
-    for x in ('ds', 'excess'):
-        for y in ('auroc_all', 'auroc_misleading', 'auroc_sig_misleading'):
-            r = spearmanr(t[x], t[y])
-            within = ', '.join(f'{ms} {_rho(g[x], g[y])}' for ms, g in t.groupby('modset'))
-            print(f'{x} vs {y}: rho {r.statistic:+.2f} p {r.pvalue:.3f} (n = {len(t)}); within set: {within}')
+    t, pf, cv = (pd.concat([x[i] for x in tabs], ignore_index=True) for i in range(3))
+    st = stats(t, pf)
+    for d, name in ((t, 'audit'), (pf, 'audit_folds'), (cv, 'audit_curves'), (st, 'audit_stats')):
+        fsio.write_csv(d, f'{out}/{name}.csv')
+    clf = getattr(cfg, 'probe_clf', LR)
+    for draw, b, name in ((chart, 'balanced', 'fig3a_balanced'), (chart, 'weighted', 'fig3b_weighted'),
+                          (chart_selection, 'balanced', 'figS4_selection')):
+        fig = draw(t, st, b, clf)
+        print('saved', fsio.savefig(fig, f'{out}/{name}.png', dpi=160))
+        plt.close(fig)
+    print(f'\nexcess weight (training folds) vs held-out AUROC, Spearman over {int(st.n.iloc[0])} models:')
+    print(st[['baseline', 'y', 'rho', 'p', 'rho_loo_min', 'rho_loo_max', 'rho_fold_mean', 'folds_same_sign']]
+          .round(3).to_string(index=False))
     return t

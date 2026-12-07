@@ -1,30 +1,11 @@
-"""Fusion and discordance across the zoo, from the discordance tables only (discordance.analyse ->
-results/zoo/discordance{,_model}): one cohort, one probe design, real donors.
+"""Cross-model summary of fusion and discordance, from the stacked discordance tables of every model: AUROC per tier for
+the best single modality, early fusion and the two late fusions (the model's own single-modality states; encoder output
++ note), and the note's excess discordance sensitivity against the AUROC lost by fusing. Readouts with too little
+signal (MIN_CAPTURE) or an invalid benchmark are drawn faded.
 
-Terms (every model x tier; probes are Readout.estimator, logistic regression):
-
-    best single modality            the highest AUROC of the model's own single-modality probes: its encoder, its
-                                    signal-only and note-only states (standalone encoders excluded)
-    early fusion                    the model reads signal + note; the probe on its prompt state (auroc_reference)
-    late fusion (LLM)               the own benchmark: average log-odds of the probes on the model's signal-only and
-                                    note-only prompt states
-    late fusion (encoder + note)    the prefusion benchmark: average log-odds of the probes on the signal encoder's
-                                    output (before the LLM) and on the note-only prompt state
-    discordance sensitivity (DS)    (AUROC − AUROC with modality m from an opposite-outcome donor) / (AUROC − 0.5):
-                                    0 = a conflicting m changes nothing, 1 = back to chance, 2 = the outcome flips
-    expected DS                     the same for late fusion (encoder + note): what the evidence before fusion warrants
-    ΔAUROC                          early fusion − late fusion (encoder + note)
-
-Figures (report -> <out>/fusion_*.{csv,png}, `mmd fusion`):
-
-    fusion_levels      which fusion level works: AUROC per tier, one box per fusion level (across models)
-    fusion_excess      how the models handle conflict (every tier): the note's excess DS (vs late fusion (encoder +
-                       note)) per set, one box per stage (prompt state, answer state, answer), and the AUROC lost by
-                       fusing (early − late fusion (encoder + note)) against it, one least-squares line
-
-Tables: fusion_levels, fusion_ds, fusion_value (ΔAUROC with every discordance measure per model x tier) and
-fusion_stats (least-squares fits: early against each late fusion; ΔAUROC against each measure).
-A readout is reliable where capture >= MIN_CAPTURE and the benchmark is valid; others are drawn faded.
+    fusion_table, ds_table, value_table, stats_table   the summary tables
+    fusion_chart, excess_chart, encoders_chart         the figures
+    report(per_mod, per_model, out)                    -> fusion_*.csv, fusion_*.png (`mmd fusion`)
 """
 from typing import Optional
 
