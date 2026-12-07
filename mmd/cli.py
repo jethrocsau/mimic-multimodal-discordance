@@ -23,6 +23,7 @@ mmd/config.py); --cohort overrides the cohort version, --define adds modality se
 Strategies: ablate, within_patient, matched_patient, matched_label_swap, cohort_mean, or all.
 """
 import subprocess
+import sys
 from typing import List, Optional
 
 import typer
@@ -110,17 +111,20 @@ def setup_check(cohort: Optional[str] = CohortOpt):
 
 @setup_app.command('llava-med')
 def setup_llava(commit: str = typer.Option(None, help='LLaVA-Med commit the existing runs used')):
-    """Install the LLaVA-Med repo code without its outdated dependency pins (after `uv sync --group llava-med`)."""
+    """Install the LLaVA-Med repo code without its outdated dependency pins (after `uv sync --group llava-med`), into
+    the environment this command runs in (on Colab, plain `uv pip` would pick the system Python)."""
     from .models.llava_med import LLAVA_MED_COMMIT
     ref = commit or LLAVA_MED_COMMIT
-    _sh(['uv', 'pip', 'install', '--no-deps', f'git+https://github.com/microsoft/LLaVA-Med.git@{ref}'])
+    _sh(['uv', 'pip', 'install', '--python', sys.executable, '--no-deps',
+         f'git+https://github.com/microsoft/LLaVA-Med.git@{ref}'])
 
 
 @setup_app.command('open-flamingo')
 def setup_open_flamingo(version: str = typer.Option('2.0.1', help='open-flamingo release OpenTSLM-Flamingo needs')):
     """Install open-flamingo 2.x without its torch==2.0.1 pin (after `uv sync --group opentslm`): the resolver can
     only pick 0.0.2, whose API OpenTSLM-Flamingo does not match. Rerun after every `uv sync` of that environment."""
-    _sh(['uv', 'pip', 'install', '--no-deps', f'open-flamingo=={version}', 'einops-exts'])
+    _sh(['uv', 'pip', 'install', '--python', sys.executable, '--no-deps', f'open-flamingo=={version}',
+         'einops-exts'])
 
 
 # ── data ───────────────────────────────────────────────────────
