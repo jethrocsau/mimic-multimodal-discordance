@@ -44,10 +44,12 @@ def in_shard(record: str, shard) -> bool:
 def _same_width(key, parts):
     """A chunk holding only signal-less records stores NaN placeholders of another width: widen them."""
     shapes = {p.shape[1:] for p in parts if p.dtype.kind == 'f' and not np.isnan(p).all()}
-    if len(shapes) != 1:
-        if len(shapes) > 1:
-            raise ValueError(f'{key}: chunks disagree on shape {shapes}')
-        return parts
+    if len(shapes) > 1:
+        raise ValueError(f'{key}: chunks disagree on shape {shapes}')
+    if not shapes:                       # all placeholders (a readout the model never fills, e.g. qwen's encoder_mean)
+        shapes = {max((p.shape[1:] for p in parts if p.dtype.kind == 'f'), key=lambda s: (len(s), s), default=None)}
+        if shapes == {None}:
+            return parts
     shape = shapes.pop()
     return [p if p.shape[1:] == shape or p.dtype.kind != 'f'
             else np.full((len(p),) + shape, np.nan, p.dtype) for p in parts]
