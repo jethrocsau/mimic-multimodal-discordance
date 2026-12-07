@@ -118,8 +118,8 @@ def chart(t: pd.DataFrame, rs: pd.DataFrame):
                         ms=8, color='#444444', mfc='#444444' if m['filled'] else 'white', mec='#444444', capsize=3)
             ax.annotate(f'{int(r.n)}', (x, r.rho_loo_min), xytext=(0, -10), textcoords='offset points', fontsize=6.5,
                         ha='center', color='grey')
-        ax.set_xticks(range(len(GROUPS)), [f'{fn} wrong, {sn} right', f'{sn} wrong, {fn} right',
-                                           'calls agree (control)'])
+        ax.set_xticks(range(len(GROUPS)), [f'{fn} wrong,\n{sn} right', f'{sn} wrong,\n{fn} right',
+                                           'calls agree\n(control)'])
         ax.axhline(0, color='k', ls='--', lw=.8)
         ax.set_ylim(-1.05, 1.05)
     ax.set_ylabel('Spearman ρ, excess weight from training folds\nvs held-out AUROC (Figure 3)')
