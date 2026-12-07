@@ -23,13 +23,14 @@ class Qwen25VL7B(HFImageTextAdapter):
     signal, modalities, default_modset = 'cxr', ('x', 'n'), 'cxr_notes'
     meta = dict(fusion='prefix (patch merger)', domain='general', params='7B', mimic_exposure='none')
     supports_mean = False
+    fixed_pixels = FIXED_PIXELS
 
     def load(self, device='cuda'):
         super().load(device)
         ip = self.proc.image_processor
-        ip.min_pixels = ip.max_pixels = FIXED_PIXELS
+        ip.min_pixels = ip.max_pixels = self.fixed_pixels
         if hasattr(ip, 'size') and isinstance(ip.size, dict):
-            ip.size = dict(ip.size, shortest_edge=FIXED_PIXELS, longest_edge=FIXED_PIXELS)
+            ip.size = dict(ip.size, shortest_edge=self.fixed_pixels, longest_edge=self.fixed_pixels)
         self.vt_name, self.vt = None, None
         self.pj_name, self.pj = find_module(self.model, 'visual.merger')
         return self
@@ -43,9 +44,25 @@ class Qwen25VL7B(HFImageTextAdapter):
 
     def inputs(self, sample):
         kw = dict(text=[self.prompt(sample)], return_tensors='pt', add_special_tokens=False)
-        if sample.signal is not None:
-            kw['images'] = [sample.signal]
+        if self.image(sample) is not None:
+            kw['images'] = [self.image(sample)]
+            kw.update(self.proc_kwargs)
         x = self.proc(**kw).to(self.dev)
         if 'pixel_values' in x:
             x['pixel_values'] = x['pixel_values'].to(self.model.dtype)
         return x
+
+
+@register
+class Qwen3VL8B(Qwen25VL7B):
+    """Qwen3-VL-8B-Instruct: the next Qwen generation, no MIMIC-CXR training. Fusion: the merged patches enter at
+    the image pad tokens as in Qwen2.5-VL, and DeepStack also adds features from three ViT layers to the first LLM
+    layers. The projector readout is the main merger (`visual.merger`), not the DeepStack mergers.
+    The ViT patch is 16 px (14 in Qwen2.5-VL), so films are resized to ~512x512 for the same ~256 merged tokens.
+    Also takes vitals and labs (text blocks)."""
+    name = 'qwen3-vl-8b'
+    hf_id = 'Qwen/Qwen3-VL-8B-Instruct'
+    revision = 'main'                 # pin a commit once the smoke test passes
+    signal, modalities, default_modset = 'cxr', ('x', 'v', 'l', 'n'), 'cxr_notes'
+    meta = dict(fusion='prefix (patch merger) + DeepStack', domain='general', params='8B', mimic_exposure='none')
+    fixed_pixels = 512 * 512          # 16 px patches, 2x2 merge: ~16x16 merged tokens per film

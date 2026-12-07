@@ -44,10 +44,12 @@ def in_shard(record: str, shard) -> bool:
 def _same_width(key, parts):
     """A chunk holding only signal-less records stores NaN placeholders of another width: widen them."""
     shapes = {p.shape[1:] for p in parts if p.dtype.kind == 'f' and not np.isnan(p).all()}
-    if len(shapes) != 1:
-        if len(shapes) > 1:
-            raise ValueError(f'{key}: chunks disagree on shape {shapes}')
-        return parts
+    if len(shapes) > 1:
+        raise ValueError(f'{key}: chunks disagree on shape {shapes}')
+    if not shapes:                       # all placeholders (a readout the model never fills, e.g. qwen's encoder_mean)
+        shapes = {max((p.shape[1:] for p in parts if p.dtype.kind == 'f'), key=lambda s: (len(s), s), default=None)}
+        if shapes == {None}:
+            return parts
     shape = shapes.pop()
     return [p if p.shape[1:] == shape or p.dtype.kind != 'f'
             else np.full((len(p),) + shape, np.nan, p.dtype) for p in parts]
@@ -156,23 +158,33 @@ class EmbeddingStore:
             idx += 1
         return saved
 
-    def load(self, keys=None, records=None, dtype=np.float32, chunks: Optional[Iterable[str]] = None):
-        """Read back under today's names, optionally only some readouts, records, or chunks (from the index)."""
+    def load(self, keys=None, records=None, dtype=np.float32, chunks: Optional[Iterable[str]] = None,
+             workers: int = 16):
+        """Read back under today's names, optionally only some readouts, records, or chunks (from the index).
+        Chunks are fetched `workers` at a time (network-bound on gs://) and assembled in chunk order."""
         want = set(records) if records is not None else None
         stored = None if keys is None else [n for k in keys for n in self.stored_names(k)] + ['record']
-        acc, recs = {}, []
-        for p in (list(chunks) if chunks is not None else self.paths()):
-            if want is not None and not any(r in want for r in self.records_of(p)):
-                continue
+        paths = [p for p in (list(chunks) if chunks is not None else self.paths())
+                 if want is None or any(r in want for r in self.records_of(p))]
+        def read(p):
             z = fsio.load_npz(p, keys=stored)
             rec = z['record']
             sel = np.ones(len(rec), bool) if want is None else np.array([r in want for r in rec])
             if not sel.any():
-                continue
+                return None
+            arrays = {}
             for k in [k for k in z if k not in META]:
                 a = z[k][sel]
-                acc.setdefault(self.names.get(k, k), []).append(a.astype(dtype) if a.dtype.kind == 'f' else a)
-            recs.append(rec[sel])
+                arrays[self.names.get(k, k)] = a.astype(dtype) if a.dtype.kind == 'f' else a
+            return rec[sel], arrays
+
+        acc, recs = {}, []
+        with ThreadPoolExecutor(max(1, workers)) as ex:
+            parts = [p for p in ex.map(read, paths) if p is not None]
+        for rec, arrays in parts:
+            for k, a in arrays.items():
+                acc.setdefault(k, []).append(a)
+            recs.append(rec)
         if not recs:
             return None
         out = {k: np.concatenate(_same_width(k, v)) for k, v in acc.items()}

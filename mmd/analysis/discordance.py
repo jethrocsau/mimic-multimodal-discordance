@@ -1,76 +1,21 @@
-"""Discordance: how much each modality can mislead a model, against how much a fair combination of the model's own
-single-modality evidence would be misled.
+"""Discordance for one model and one modality set: how much a conflicting modality misleads the model, compared with
+how much a late fusion of the model's own single-modality evidence is misled. Each stay is scored with its own inputs
+(reference), with one modality removed (without), and with one modality from a donor in the same fold, age band and
+sex who had the same outcome (matched, a negative control) or the opposite outcome (counterfactual). The model track
+is a cross-fitted, Platt-calibrated probe on the model's hidden state, or the model's own yes / no answer; the
+benchmark track averages single-modality probes (the model's own single-input states, its pre-fusion encoder output
+with the note-only state, or a standalone encoder). From the per-arm AUROCs it reports necessity, discordance
+sensitivity DS = (AUROC_ref - AUROC_counterfactual) / (AUROC_ref - 0.5), the substitution effect, their excess over
+the benchmark and an age + sex baseline, and saves the per-stay scores the figure modules read.
 
-Four arms, scored on the SAME stays (paired), so differences between arms are never differences between patients:
-
-    arm              the input                                        in the manifest
-    reference        every modality the stay's own                     config 'ref'
-    without m        modality m removed                                ablate, slot m
-    matched m        m from a same-outcome donor                       matched, slot m        (one AUROC per draw)
-    counterfactual m m from an opposite-outcome donor (conflicting)    counterfactual, slot m (one AUROC per draw)
-
-plus, for the benchmark, each stay's (and each donor's) "only m" input (the core ablation keeping only m).
-
-Two tracks, each reduced to the same metrics:
-
-    model track       the model's score for each arm's input
-    benchmark track   late fusion of the model's OWN single-modality evidence: one calibrated probe per modality,
-                      trained on the "only m" inputs, gives log-odds lo_m; the benchmark score is their average.
-                      Arms: reference = mean_m lo_m(own); without m = mean over the other modalities;
-                      matched / counterfactual m = the DONOR's lo_m averaged with the stay's own other modalities.
-                      Each single-modality probe is Platt-calibrated (inner cross-validation), so the log-odds
-                      being averaged are on one scale whatever the classifier.
-                      It is what the model would do under each perturbation if it simply added up what it reads
-                      from each modality alone ("expected").
-
-A frame is one Readout (what is scored, with which classifier):
-
-    answer            the model's own answer, yes_log_odds (else logit P(Yes)). The model track uses it as is; the
-                      benchmark's per-modality "probe" is a one-variable logistic calibration of the only-m answer.
-    probes            every vector readout x every classifier mmd uses (probe.default_classifiers: logistic
-                      regression, and XGBoost where it is installed). The model track is a probe fitted on the
-                      reference inputs and applied unchanged to every arm (as probe.Probe); the benchmark's
-                      per-modality probe is the same classifier fitted on the only-m inputs.
-
-Every probe is cross-fitted on the manifest's folds: fitted on the other folds, it scores the held-out fold's stays
-and their donors (donors come from the recipient's own fold, so no probe has seen a stay it scores). Donor arms are
-scored PER DRAW and their AUROC is the mean over draws of one AUROC per draw: averaging the scores over donors first
-would inflate the matched AUROC and deflate the counterfactual one (see effects.auroc_by_draw).
-
-Per modality m, on each track (capture = AUROC(reference) − 0.5):
-
-    necessity                 (AUROC(reference) − AUROC(without m)) / capture        lost when m is absent
-    discordance sensitivity   (AUROC(reference) − AUROC(counterfactual m)) / capture lost when m conflicts
-    substitution effect       AUROC(reference) − AUROC(matched m)                    negative control, ≈ 0
-    discordance gap           discordance sensitivity − necessity                    descriptive
-    need share / conflict share   necessity / Σ, discordance sensitivity / Σ         (negatives clipped to 0)
-
-and between the tracks (expected_* = the benchmark's value):
-
-    excess necessity                  necessity − expected necessity
-    excess discordance sensitivity    discordance sensitivity − expected discordance sensitivity   (headline:
-                                      > 0 m misleads the model more than its own evidence from m justifies)
-    modality bias score               conflict share − expected conflict share (Σ = 0)
-
-Per frame: total modality bias = ½ Σ |modality bias score|, the dominant modality, `low_capture` (capture <
-MIN_CAPTURE: every ratio divides by capture) and `benchmark_valid` (the benchmark's reference AUROC reaches the best
-single modality's: a fair combination should do at least as well as its best part; expected and excess values of an
-invalid benchmark are reported but should not be read).
-
-Demographic baseline: per frame, the AUROC of age + sex alone (DEMOGRAPHICS), cross-fitted on the same folds and
-the same paired stays with the frame's classifier (logistic regression for the answer): what any model should beat.
-`auroc_over_demographics` = AUROC(reference) − demographic AUROC. Donors share the recipient's age group and sex, so
-the perturbations leave the demographic baseline unchanged.
-
-The analysis only READS the store (ModelData): extra records there (other strategies, prompt variants, a later dose
-run) are ignored. Every row carries `dose` (100 = the whole modality swapped); a later dose-response run adds rows.
-
-    arm_configs -> ModelData -> shared_cohort -> analyse -> frame -> (model_scores, benchmark_scores) -> metrics
+    arm_configs, ModelData, shared_cohort   the stored records of each arm; one model's data; the stays all models share
+    Readout, crossfit, probe_estimator      what is scored, and how each probe is fitted and cross-fitted on the folds
+    analyse(data, stays, readouts)          every frame of one model -> Result (tables and per-stay scores)
 """
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -92,6 +37,19 @@ MIN_STAYS = 20
 MIN_CAPTURE = 0.05
 VALID_TOL = 0.005
 EPS = 1e-6
+OWN, PREFUSION, ENCODER = 'own', 'prefusion', 'encoder:'
+BENCHMARKS = (OWN, PREFUSION)              # the default; 'encoder:<name>' (analysis.encoders) adds a standalone encoder
+BENCHMARK_CLF = 'Logistic regression'          # the prefusion sources' classifier for a frame without one (answer)
+# The pre-fusion readout of each model: what its signal encoder hands to the LLM. An adapter's own
+# `encoder_readout` attribute takes precedence over this table.
+ENCODER_READOUT = {
+    'opentslm-sp': 'ECG projector mean', 'opentslm-sp-gemma': 'ECG projector mean',
+    'opentslm-sp-3b': 'ECG projector mean', 'opentslm-flamingo': 'series media mean',
+    'opentslm-flamingo-gemma': 'series media mean', 'opentslm-flamingo-3b': 'series media mean',
+    'chatts-8b': 'ECG series encoder mean', 'gemma3-4b': 'signal projector mean',
+    'llama3.2-vision-11b': 'signal projector mean', 'llava-med': 'CXR projector mean',
+    'qwen2.5-vl-7b': 'signal projector mean', 'qwen3-vl-8b': 'signal projector mean',
+    'internvl3-8b': 'signal projector mean'}
 
 
 # ── arms: which stored records each arm reads ───────────────────────────────
@@ -121,12 +79,19 @@ def needed_records(arms: pd.DataFrame) -> set:
     return set(arms.record) | set(arms.donor_only.dropna())
 
 
-def complete(arms: pd.DataFrame, have: Callable[[pd.Series], np.ndarray]) -> pd.DataFrame:
+def complete(arms: pd.DataFrame, have: Callable[[pd.Series], np.ndarray],
+             sources: Sequence[tuple] = ()) -> pd.DataFrame:
     """Per level, the stays with EVERY arm, modality and draw available, their donors' "only m" records included
-    (the paired stays). have(records) -> bool array."""
+    (the paired stays). have(records) -> bool array. sources: (mod, have) of benchmark evidence read from another
+    readout, which must also hold that modality's "only m" inputs (the stay's and its donors')."""
     ok = have(arms.record)
     donor = arms.arm.isin(DONOR_ARMS).to_numpy()
     ok[donor] &= have(arms.donor_only[donor])
+    for m, has in sources:
+        of_m = (arms['mod'] == m).to_numpy()
+        own = of_m & (arms.arm == 'only').to_numpy()
+        ok[own] &= has(arms.record[own])
+        ok[donor & of_m] &= has(arms.donor_only[donor & of_m])
     cell = arms.arm + '|' + arms['mod'] + '|' + arms.draw.astype(str)
     out = []
     for lv, g in arms.assign(cell=cell, ok=ok).groupby('level_id', sort=False):
@@ -226,6 +191,7 @@ class ModelData:
     manifest: object                        # cohort.Manifest
     store: object                           # store.EmbeddingStore (only read)
     arms: pd.DataFrame
+    cfg: object = None                      # config.Config: for the adapter's lookup readouts (extra_readouts)
 
     @property
     def levels(self) -> List[str]:
@@ -277,11 +243,46 @@ class ModelData:
             if got is not None and spec.key in got and not np.isfinite(got[spec.key]).any():
                 print(f'  {spec.name}: no value once the signal is removed (a signal-only readout), skipped')
                 return None
-        run = self.store.load(keys=[spec.key], records=set(records), chunks=self.chunks)
-        if run is None or spec.key not in run or len(run[spec.key]) != len(run['record']):
-            print(f'  {spec.name}: not stored for every record of these arms, skipped')
+        return self._load(spec.name, spec.key, records)
+
+    def _load(self, name, key, records) -> Optional[Matrix]:
+        run = self.store.load(keys=[key], records=set(records), chunks=self.chunks)
+        if run is None or key not in run or len(run[key]) != len(run['record']):
+            print(f'  {name}: not stored for every record of these arms, skipped')
             return None
-        return Matrix(run['record'], run[spec.key].reshape(len(run['record']), -1))
+        return Matrix(run['record'], run[key].reshape(len(run['record']), -1))
+
+    # ── the prefusion benchmark's evidence ──────────────────────────────────
+    @property
+    def signals(self) -> List[str]:
+        return [m for m in self.modset.mods if m != NOTE]
+
+    @property
+    def encoder_name(self) -> Optional[str]:
+        return getattr(self.adapter, 'encoder_readout', None) or ENCODER_READOUT.get(self.name)
+
+    @property
+    def prompt_spec(self):
+        """The prompt-state readout (the stored key prompt_*): the note's evidence before the answer."""
+        return next((s for s in self.adapter.readouts if s.key.startswith('prompt_')), None)
+
+    def encoder(self, records) -> Optional[Matrix]:
+        """The pre-fusion readout (encoder_name) for `records`: a stored readout, else one of the adapter's lookup
+        readouts (extra_readouts). NaN rows where a record carries no signal."""
+        name = self.encoder_name
+        if name is None:
+            return None
+        spec = next((s for s in self.adapter.readouts if s.name == name), None)
+        if spec is not None:
+            return self._load(name, spec.key, records)
+        run_dir = self.cfg.emb_dir(self.name) if self.cfg is not None else ''
+        emb = next((e for e in self.adapter.extra_readouts(self.cfg, self.manifest, self.store, run_dir)
+                    if e.name == name), None)
+        if emb is None:
+            print(f'  {name}: no such readout, prefusion benchmark skipped')
+            return None
+        records = list(records)
+        return Matrix(records, emb.matrix(records))
 
 
 # ── readouts: what a frame scores, and with which classifier ─────────────────
@@ -316,9 +317,14 @@ class Readout:
         return self.make is None
 
     @property
+    def estimator(self) -> Callable:
+        """The one probe design: the readout's pipeline, Platt-calibrated. Model track and benchmarks alike."""
+        return calibrated(self.make)
+
+    @property
     def unimodal(self) -> Callable:
-        """The benchmark's single-modality probe builder."""
-        return _calibration if self.is_answer else calibrated(self.make)
+        """The own benchmark's single-modality probe builder."""
+        return _calibration if self.is_answer else self.estimator
 
     @property
     def demographic(self) -> Callable:
@@ -330,13 +336,33 @@ class Readout:
 
     @classmethod
     def probe(cls, spec, clf_name, clf, pca) -> 'Readout':
-        from .probe import Probe
-        return cls(spec.name, spec.family, clf_name,
-                   make=lambda nt, nf: Probe(clf, clf_name).pipeline(pca, nt, nf),
-                   make_demo=lambda nt, nf: Probe(clf, clf_name).pipeline(None, nt, nf))
+        return cls(spec.name, spec.family, clf_name, make=pipeline(clf_name, clf, pca),
+                   make_demo=pipeline(clf_name, clf, None))
+
+
+def pipeline(clf_name, clf, pca) -> Callable:
+    """make(n_train, n_features): StandardScaler -> PCA (min(pca, n_train - 1, n_features)) -> classifier."""
+    from .probe import Probe
+    return lambda nt, nf: Probe(clf, clf_name).pipeline(pca, nt, nf)
+
+
+def probe_estimator(clf_name, clf, pca) -> Callable:
+    """The one probe design (Readout.estimator) for a classifier and PCA width, without a readout."""
+    return calibrated(pipeline(clf_name, clf, pca))
 
 
 ANSWER = Readout('answer', 'answer', 'no probe (answer log-odds)')
+
+
+class Source(NamedTuple):
+    """One modality's single-input evidence for a benchmark: the matrix its "only m" inputs are read from, and the
+    probe fitted on them."""
+    X: Matrix
+    make: Callable
+
+
+def own_sources(X: Matrix, readout: Readout, mods) -> Dict[str, Source]:
+    return {m: Source(X, readout.unimodal) for m in mods}
 
 
 # ── the two tracks ───────────────────────────────────────────────────────────
@@ -358,9 +384,13 @@ def crossfit(fit_rec, fit_y, fit_fold, pred_rec, pred_fold, X: Matrix, make) -> 
 @dataclass
 class LevelScores:
     """Both tracks' scores for one level's arms, and what came out of computing them."""
-    scores: pd.DataFrame                    # one row per (track, arm, mod, draw, stay)
-    best_unimodal_auroc: float
+    scores: pd.DataFrame                    # one row per (track, benchmark, arm, mod, draw, stay)
+    unimodal_auroc: Dict[str, Dict[str, float]]   # benchmark -> mod -> AUROC of its single-modality probe
     demographic_auroc: float = np.nan
+
+    def best_unimodal_auroc(self, benchmark: str) -> float:
+        v = [a for a in self.unimodal_auroc.get(benchmark, {}).values() if np.isfinite(a)]
+        return max(v) if v else np.nan
 
 
 def model_scores(a: pd.DataFrame, X: Matrix, tier: Tier, readout: Readout) -> np.ndarray:
@@ -369,13 +399,13 @@ def model_scores(a: pd.DataFrame, X: Matrix, tier: Tier, readout: Readout) -> np
         return X(a.record)[:, 0].astype(float)
     y, f = tier.labels.reindex(a.stay_id).to_numpy(), tier.folds.reindex(a.stay_id).to_numpy()
     ref = a[a.arm == 'reference']
-    return crossfit(ref.record, y[ref.index], f[ref.index], a.record, f, X, readout.make)
+    return crossfit(ref.record, y[ref.index], f[ref.index], a.record, f, X, readout.estimator)
 
 
-def benchmark_scores(arms: pd.DataFrame, a: pd.DataFrame, X: Matrix, tier: Tier, readout: Readout) -> tuple:
-    """(benchmark score per row of `a`, single-modality log-odds per stay {mod: Series}). Each modality's probe is
-    fitted on the "only m" inputs and scores the stay's own and its donors' only-m inputs; the benchmark averages
-    the log-odds, with the donor's in place of the stay's for the swapped modality."""
+def benchmark_scores(arms: pd.DataFrame, a: pd.DataFrame, tier: Tier, sources: Dict[str, Source]) -> tuple:
+    """(benchmark score per row of `a`, single-modality log-odds per stay {mod: Series}). Each modality's probe
+    (sources[m]) is fitted on the "only m" inputs and scores the stay's own and its donors' only-m inputs; the
+    benchmark averages the log-odds, with the donor's in place of the stay's for the swapped modality."""
     mods = sorted(set(arms['mod']) - {''})
     k, f_row = len(mods), tier.folds.reindex(a.stay_id).to_numpy()
     own = arms[arms.arm == 'only'].set_index(['mod', 'stay_id']).record
@@ -386,7 +416,7 @@ def benchmark_scores(arms: pd.DataFrame, a: pd.DataFrame, X: Matrix, tier: Tier,
         fo = tier.folds.reindex(o.index).to_numpy()
         lo = crossfit(o.to_numpy(), tier.labels.reindex(o.index).to_numpy(), fo,
                       np.concatenate([o.to_numpy(), a.donor_only[dm].to_numpy()]),
-                      np.concatenate([fo, f_row[dm]]), X, readout.unimodal)
+                      np.concatenate([fo, f_row[dm]]), sources[m].X, sources[m].make)
         lo_own[m] = pd.Series(lo[:len(o)], index=o.index)
         lo_donor[dm] = lo[len(o):]
     own_mat = pd.DataFrame(lo_own).reindex(a.stay_id).to_numpy()            # rows of a x mods
@@ -400,17 +430,23 @@ def benchmark_scores(arms: pd.DataFrame, a: pd.DataFrame, X: Matrix, tier: Tier,
     return bench, lo_own
 
 
-def level_scores(arms: pd.DataFrame, X: Matrix, tier: Tier, readout: Readout) -> LevelScores:
-    """Both tracks for one level's complete arms, the best single modality's AUROC, and the demographic AUROC."""
+def _auroc(tier: Tier, s: pd.Series) -> float:
+    y = tier.labels.reindex(s.index)
+    return float(roc_auc_score(y, s)) if y.nunique() == 2 and s.notna().all() else np.nan
+
+
+def level_scores(arms: pd.DataFrame, X: Matrix, tier: Tier, readout: Readout,
+                 benchmarks: Dict[str, Dict[str, Source]]) -> LevelScores:
+    """The model track once and every benchmark track for one level's complete arms, each benchmark's
+    single-modality AUROCs, and the demographic AUROC."""
     a = arms[arms.arm.isin(ARMS)].reset_index(drop=True)
-    model = model_scores(a, X, tier, readout)
-    bench, lo_own = benchmark_scores(arms, a, X, tier, readout)
     base = a[['level_id', 'stay_id', 'arm', 'mod', 'draw', 'dose']].assign(y=tier.labels.reindex(a.stay_id).to_numpy())
-    uni = [roc_auc_score(tier.labels.reindex(s.index), s) for s in lo_own.values()
-           if tier.labels.reindex(s.index).nunique() == 2 and s.notna().all()]
-    scores = pd.concat([base.assign(track='model', score=model), base.assign(track='benchmark', score=bench)],
-                       ignore_index=True)
-    return LevelScores(scores, max(uni) if uni else np.nan,
+    parts, uni = [base.assign(track='model', benchmark='', score=model_scores(a, X, tier, readout))], {}
+    for name, sources in benchmarks.items():
+        bench, lo_own = benchmark_scores(arms, a, tier, sources)
+        parts.append(base.assign(track='benchmark', benchmark=name, score=bench))
+        uni[name] = {m: _auroc(tier, s) for m, s in lo_own.items()}
+    return LevelScores(pd.concat(parts, ignore_index=True), uni,
                        demographic_auroc(tier, arms.stay_id, readout.demographic))
 
 
@@ -429,15 +465,17 @@ def demographic_auroc(tier: Tier, stays, make=_demographic_lr) -> float:
 
 # ── metrics ──────────────────────────────────────────────────────────────────
 def arm_aurocs(scores: pd.DataFrame) -> pd.DataFrame:
-    """One row per (level, dose, track, arm, mod): AUROC (donor arms: mean over draws of one AUROC per draw), the
-    per-draw range, stays and deaths."""
+    """One row per (level, dose, track, benchmark, arm, mod): AUROC (donor arms: mean over draws of one AUROC per
+    draw), the per-draw range, stays and deaths."""
     rows = []
-    for (lv, dose, tr, arm, mod), g in scores.groupby(['level_id', 'dose', 'track', 'arm', 'mod'], sort=False):
+    keys = ['level_id', 'dose', 'track', 'benchmark', 'arm', 'mod']
+    for (lv, dose, tr, bm, arm, mod), g in scores.groupby(keys, sort=False):
         g = g.dropna(subset=['score'])
         per = [roc_auc_score(d.y, d.score) for _, d in g.groupby('draw') if d.y.nunique() == 2]
         if not per:
             continue
-        rows.append(dict(level_id=lv, dose=int(dose), track=tr, arm=arm, mod=mod, auroc=float(np.mean(per)),
+        rows.append(dict(level_id=lv, dose=int(dose), track=tr, benchmark=bm, arm=arm, mod=mod,
+                         auroc=float(np.mean(per)),
                          auroc_min=float(np.min(per)), auroc_max=float(np.max(per)), draws=len(per),
                          n=int(g.stay_id.nunique()), died=int(g.drop_duplicates('stay_id').y.sum())))
     return pd.DataFrame(rows)
@@ -504,24 +542,27 @@ def summarise(lv, dose, d: pd.DataFrame, best_unimodal: float, demographic: floa
                 demographic_auroc=demographic, auroc_over_demographics=a_ref - demographic)
 
 
-def metrics(au: pd.DataFrame, mods, levels: Dict[str, LevelScores]) -> tuple:
-    """(per modality, per frame) from both tracks' arm AUROCs of one frame."""
+def metrics(au: pd.DataFrame, mods, levels: Dict[str, LevelScores], benchmark: str) -> tuple:
+    """(per modality, per frame) of one frame against one benchmark, from the arm AUROCs."""
     mt = track_metrics(au[au.track == 'model'], mods)
     if mt.empty:
         return mt, pd.DataFrame()
-    bt = track_metrics(au[au.track == 'benchmark'], mods)
+    bt = track_metrics(au[(au.track == 'benchmark') & (au.benchmark == benchmark)], mods)
     on = ['level_id', 'dose', 'mod']
     if bt.empty:
         bt = mt[on].assign(**{c: np.nan for c in EXPECTED})
     pm = mt.merge(bt[on + EXPECTED].rename(columns={c: f'expected_{c}' for c in EXPECTED}), on=on, how='left')
+    pm['expected_auroc_only'] = [levels[lv].unimodal_auroc.get(benchmark, {}).get(m, np.nan) if lv in levels
+                                 else np.nan for lv, m in zip(pm.level_id, pm['mod'])]
     pm['excess_necessity'] = pm.necessity - pm.expected_necessity
     pm['excess_discordance_sensitivity'] = pm.discordance_sensitivity - pm.expected_discordance_sensitivity
     pm['modality_bias_score'] = pm.conflict_share - pm.expected_conflict_share
-    rows = [summarise(lv, dose, d, levels[lv].best_unimodal_auroc if lv in levels else np.nan,
+    rows = [summarise(lv, dose, d, levels[lv].best_unimodal_auroc(benchmark) if lv in levels else np.nan,
                       levels[lv].demographic_auroc if lv in levels else np.nan)
             for (lv, dose), d in pm.groupby(['level_id', 'dose'], sort=False)]
     pm['benchmark_valid'] = pm.level_id.map({r['level_id']: r['benchmark_valid'] for r in rows})
-    return pm[on + [c for c in pm.columns if c not in on]], pd.DataFrame(rows)
+    pm, pf = pm.assign(benchmark=benchmark), pd.DataFrame(rows).assign(benchmark=benchmark)
+    return pm[on + [c for c in pm.columns if c not in on]], pf
 
 
 # ── results ──────────────────────────────────────────────────────────────────
@@ -570,57 +611,134 @@ def saturation(scores: pd.DataFrame) -> pd.Series:
 
 
 # ── analysis ─────────────────────────────────────────────────────────────────
-def frame(arms: pd.DataFrame, X: Matrix, tiers: Dict[str, Tier], readout: Readout) -> Result:
-    """Both tracks and all metrics for one readout, every level of `arms` (restricted to its complete stays)."""
-    arms = complete(arms, X.have)
-    levels = {lv: level_scores(g, X, tiers[lv], readout) for lv, g in arms.groupby('level_id', sort=False)
+def frame(arms: pd.DataFrame, X: Matrix, tiers: Dict[str, Tier], readout: Readout,
+          benchmarks: Optional[Dict[str, Optional[Dict[str, Source]]]] = None) -> Result:
+    """The model track and every benchmark, with all metrics, for one readout, every level of `arms`. benchmarks:
+    name -> sources (None = the readout's own evidence); default: the own benchmark only. Every benchmark is scored
+    on the same stays: those complete for the readout AND for every benchmark source."""
+    mods = sorted(set(arms['mod']) - {''})
+    benchmarks = {name: src or own_sources(X, readout, mods) for name, src in (benchmarks or {OWN: None}).items()}
+    other = [(m, s.X.have) for src in benchmarks.values() for m, s in src.items() if s.X is not X]
+    arms = complete(arms, X.have, other)
+    levels = {lv: level_scores(g, X, tiers[lv], readout, benchmarks) for lv, g in arms.groupby('level_id', sort=False)
               if g.stay_id.nunique() >= MIN_STAYS}
     if not levels:
         return Result()
     scores = pd.concat([s.scores for s in levels.values()], ignore_index=True)
     au = arm_aurocs(scores)
-    per_mod, per_model = metrics(au, sorted(set(arms['mod']) - {''}), levels)
-    return Result(scores, au, per_mod, per_model).assign(**readout.info)
+    tabs = [metrics(au, mods, levels, name) for name in benchmarks]
+    stack = lambda i: pd.concat([t[i] for t in tabs if len(t[i])], ignore_index=True) if any(len(t[i]) for t in tabs) \
+        else pd.DataFrame()
+    return Result(scores, au, stack(0), stack(1)).assign(**readout.info)
 
 
 def shared_cohort(models: List[ModelData]) -> Dict[str, set]:
-    """The one cohort every model of a modality set is analysed on: per level, the stays complete for EVERY model."""
-    cohort = None
+    """The one cohort every model of a modality set is analysed on: per level, the stays complete for every model
+    that has that level (a model run on some levels only, e.g. L1, constrains those levels and no others)."""
+    cohort: Dict[str, set] = {}
     for d in models:
-        got = d.complete_stays()
-        if not got:
-            return {}
-        print(f'  {d.name}: {({lv: len(v) for lv, v in got.items()})} stays with every input')
-        cohort = got if cohort is None else {lv: cohort.get(lv, set()) & got.get(lv, set())
-                                             for lv in set(cohort) | set(got)}
-    return {lv: v for lv, v in (cohort or {}).items() if v}
+        got = {lv: v for lv, v in d.complete_stays().items() if v}
+        print(f'  {d.name}: {({lv: len(v) for lv, v in sorted(got.items())})} stays with every input')
+        for lv, v in got.items():
+            cohort[lv] = cohort[lv] & v if lv in cohort else set(v)
+    return {lv: v for lv, v in cohort.items() if v}
 
 
-def analyse(data: ModelData, stays: Dict[str, set] = None, readouts=None, pca_dim: int = 512) -> Result:
-    """Every frame of one model: its answer, and every vector readout x classifier (probe.default_classifiers).
-    readouts: names or keys to keep (default: all). stays: level -> the stays to use (shared_cohort); default: every
-    stay with all inputs."""
+class Evidence:
+    """One model's matrices for one analysis (the records its arms read): every readout on demand, and the two the
+    prefusion benchmark shares across frames (encoder, prompt state) loaded once."""
+
+    def __init__(self, data: ModelData, records, pca_dim: int, benchmarks: Sequence[str] = BENCHMARKS):
+        from . import encoders
+        unknown = {b for b in benchmarks if b not in BENCHMARKS
+                   and not (b.startswith(ENCODER) and b[len(ENCODER):] in encoders.ENCODERS)}
+        if unknown:
+            raise ValueError(f'unknown benchmark {sorted(unknown)}; known: {", ".join(BENCHMARKS)}, '
+                             + ', '.join(ENCODER + n for n in encoders.ENCODERS))
+        self.data, self.records, self.pca_dim, self.benchmarks = data, records, pca_dim, tuple(benchmarks)
+        self._kept: Dict[str, Optional[Matrix]] = {}
+
+    def _keep(self, key, load) -> Optional[Matrix]:
+        if key not in self._kept:
+            self._kept[key] = load()
+        return self._kept[key]
+
+    def readout(self, spec) -> Optional[Matrix]:
+        prompt = self.data.prompt_spec
+        if set(self.benchmarks) - {OWN} and prompt is not None and spec.key == prompt.key:
+            return self._keep(spec.key, lambda: self.data.readout(spec, self.records))
+        return self.data.readout(spec, self.records)
+
+    def _standalone(self, name: str) -> Optional[Matrix]:
+        """A standalone encoder's vectors (analysis.encoders) for the records, when staged for this set."""
+        from . import encoders
+        emb = encoders.embeddings(self.data.cfg, self.data.manifest, name)
+        if emb is None:
+            print(f'  encoder {name}: not staged for {self.data.modset.name} (mmd encoders stage), skipped')
+            return None
+        return Matrix(self.records, emb.matrix(self.records))
+
+    def prefusion(self, clf_name: str, clf, encoder: Optional[str] = None) -> Optional[Dict[str, Source]]:
+        """The signal from the model's encoder (or the standalone `encoder`), the note from the prompt state on the
+        note-only input; None when either is missing, or the set has more than one signal or not the encoder's."""
+        from . import encoders
+        d = self.data
+        if len(d.signals) != 1 or d.prompt_spec is None:
+            return None
+        if encoder is None:
+            sig = self._keep('encoder', lambda: d.encoder(self.records))
+        elif encoders.get(encoder).mod != d.signals[0]:
+            return None
+        else:
+            sig = self._keep(ENCODER + encoder, lambda: self._standalone(encoder))
+        note = self.readout(d.prompt_spec)
+        if sig is None or note is None:
+            return None
+        make = probe_estimator(clf_name, clf, self.pca_dim)
+        return {d.signals[0]: Source(sig, make), NOTE: Source(note, make)}
+
+    def benchmarks_for(self, clf_name: str, clf) -> Dict[str, Optional[Dict[str, Source]]]:
+        """name -> sources (None = the frame's own readout) for a frame scored with this classifier."""
+        out = {OWN: None} if OWN in self.benchmarks else {}
+        for name in self.benchmarks:
+            if name == PREFUSION or name.startswith(ENCODER):
+                src = self.prefusion(clf_name, clf, None if name == PREFUSION else name[len(ENCODER):])
+                if src is not None:
+                    out[name] = src
+        return out
+
+
+def analyse(data: ModelData, stays: Dict[str, set] = None, readouts=None, pca_dim: int = 0,
+            benchmarks: Sequence[str] = BENCHMARKS, classifiers: Sequence[str] = None) -> Result:
+    """Every frame of one model: its answer, and every vector readout x classifier (probe.default_classifiers),
+    each against every benchmark (BENCHMARKS). readouts: names or keys to keep (default: all); classifiers: names to
+    keep (default: all). stays: level -> the stays to use (shared_cohort); default: every stay with all inputs."""
     from .probe import RAW_KEY, default_classifiers
     arms, tiers = (data.arms if stays is None else restrict(data.arms, stays)), data.tiers
+    records = sorted(needed_records(arms))
     want = lambda *names: readouts is None or any(n in readouts for n in names)
+    clfs = {n: c for n, c in default_classifiers().items() if not classifiers or n in classifiers}
+    ev = Evidence(data, records, pca_dim, benchmarks)
     results = []
+    stays_per_level = lambda r: r.per_model.drop_duplicates('level_id').n.tolist()
     if want(ANSWER.name) and data.answer is not None:
-        r = frame(arms, data.answer, tiers, ANSWER)
+        bench = ev.benchmarks_for(BENCHMARK_CLF, default_classifiers()[BENCHMARK_CLF])
+        r = frame(arms, data.answer, tiers, ANSWER, bench)
         if r:
             r.per_model = r.per_model.assign(log_odds_share=data.log_odds_share,
                                              saturated=r.per_model.level_id.map(saturation(r.scores)))
             results.append(r)
-            print(f'  answer: {r.per_model.n.tolist()} stays per level')
-    clfs = default_classifiers()
+            print(f'  answer: {stays_per_level(r)} stays per level')
     for spec in data.adapter.readouts:
         if spec.key == RAW_KEY or not want(spec.name, spec.key):
             continue
-        X = data.readout(spec, sorted(needed_records(arms)))
+        X = ev.readout(spec)
         if X is None:
             continue
         for name, clf in clfs.items():
-            r = frame(arms, X, tiers, Readout.probe(spec, name, clf, pca_dim if spec.pca == 'pca' else spec.pca))
-            print(f'  {spec.name} · {name}: ' + (f'{r.per_model.n.tolist()} stays per level' if r else
+            r = frame(arms, X, tiers, Readout.probe(spec, name, clf, pca_dim if spec.pca == 'pca' else spec.pca),
+                      ev.benchmarks_for(name, clf))
+            print(f'  {spec.name} · {name}: ' + (f'{stays_per_level(r)} stays per level' if r else
                                                  'too few stays with every arm, skipped'))
             results.append(r)
     res = Result.concat(results).assign(model=data.name, modset=data.modset.name, mods='+'.join(data.modset.mods))

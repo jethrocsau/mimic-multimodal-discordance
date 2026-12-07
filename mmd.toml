@@ -1,3 +1,27 @@
 root = "gs://mimic-mmd"
 project = "ace-apex-508114-n9"
 cohort_version = "v1"
+
+[mmd.analysis]   # the paper analysis, `mmd analyze`
+modsets = ["ecg_notes", "cxr_notes"]   # two-modality sets, in figure order
+state = "answer"                       # early fusion read from the answer mean state
+other_states = ["prompt", "output"]    # readouts compared with it (Figure S5): prompt state, own yes / no answer
+level = "L3"                           # tier
+w_step = 0.05                          # step of the late-fusion note weight w
+n_boot = 300                           # stay bootstrap resamples (Figures 1, 2)
+n_boot_audit = 1000                    # stay bootstrap resamples of the held-out AUROCs (Figure 3)
+margin = -0.01                         # non-inferiority margin, late - early fusion AUROC (Figure 1)
+
+[mmd.analysis.cohort]   # cohort version of each set's embeddings
+ecg_notes = "v1"
+cxr_notes = "v2"
+[mmd.modsets]   # extra sets on top of the built-ins (e ECG, x CXR, v vitals, l labs, n note)
+ecg_vitals = ["e", "v"]
+ecg_labs = ["e", "l"]
+cxr_vitals = ["x", "v"]
+cxr_labs = ["x", "l"]
+vitals_labs = ["v", "l"]
+ecg_vitals_notes = ["e", "v", "n"]
+ecg_labs_notes = ["e", "l", "n"]
+cxr_vitals_notes = ["x", "v", "n"]
+cxr_labs_notes = ["x", "l", "n"]

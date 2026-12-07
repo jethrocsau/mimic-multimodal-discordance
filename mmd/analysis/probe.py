@@ -1,17 +1,12 @@
-"""Embeddings and the probe that turns them into a predicted 1-year risk for every perturbed configuration.
+"""Embeddings and the probe pipeline. Embeddings maps record ids to a feature matrix, from the arrays saved by the model
+passes or by looking up the pre-fusion vector of the record in each slot. Probe is fitted once per fold on the
+reference embeddings of the training folds and scores every perturbed configuration of the held-out stays;
+raw_scores uses the model's own yes probability instead. Both return one long table, one row per (stay,
+configuration).
 
-    Embeddings   record ids -> a feature matrix (NaN rows where a record has no value)
-        .from_store    arrays saved by the model passes, keyed by the full record id
-                       (model-level: every configuration was its own forward pass)
-        .from_lookup   a unimodal pre-fusion vector looked up by the record actually in the slot
-                       (feature-level: free, so it can use every donor draw)
-    Probe        fitted ONCE per fold on the reference embeddings of the training folds, then scores every
-                 perturbed configuration of the test-fold stays unchanged. Δ = p(config) - p(ref), averaged over
-                 donor draws.
-    raw_scores   the same table for yes_probability read as the model's own risk score, no probe.
-
-Both return one LONG table, one row per (stay, configuration): level_id, readout, readout_family, clf, stay_id,
-y, fold, config, family, slot, order, p, p_ref, delta, shift, n. The reference has its own rows (config 'ref').
+    default_classifiers()   the probe classifiers (logistic regression; XGBoost where installed)
+    Embeddings              record ids -> feature matrix (.from_store, .from_lookup)
+    Probe, raw_scores       per-configuration risk scores, from a probe or as the model answered
 """
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Sequence

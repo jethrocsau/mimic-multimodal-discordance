@@ -1,0 +1,19 @@
+config {
+  type: "table",
+  tags: ["extract"],
+  description: "The ECG cart's own readout (MIMIC-IV-ECG machine_measurements) for every ECG in x_ecg, one row per study_id, copied as recorded: interval time points (ms on the median beat), axes (degrees), acquisition settings and the automated statements report_0..report_17. Nothing is derived or cleaned (sentinel codes such as 29999 stay as recorded); the -tsfeat text models are given these fields verbatim (models/series_text.ecg_machine_text). subject_id / cart_id / ecg_time are left out: they identify the record, not the tracing.",
+  bigquery: {
+    clusterBy: ["study_id"]
+  }
+}
+
+SELECT
+  m.study_id,
+  m.rr_interval, m.p_onset, m.p_end, m.qrs_onset, m.qrs_end, m.t_end,
+  m.p_axis, m.qrs_axis, m.t_axis,
+  m.bandwidth, m.filtering,
+  m.report_0, m.report_1, m.report_2, m.report_3, m.report_4, m.report_5, m.report_6, m.report_7, m.report_8,
+  m.report_9, m.report_10, m.report_11, m.report_12, m.report_13, m.report_14, m.report_15, m.report_16,
+  m.report_17
+FROM ${ref("machine_measurements")} m
+WHERE m.study_id IN (SELECT DISTINCT study_id FROM ${ref("x_ecg")})

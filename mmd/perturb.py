@@ -29,6 +29,7 @@ from typing import Dict, List, Sequence
 
 import pandas as pd
 
+from . import fsio
 from .cohort import CONFIG_COLUMNS, DonorPlan, Manifest, TierCohort
 from .modsets import NOTE, ModalitySet, slot_name
 from .records import donor_slot, parse_record, record_id
@@ -166,15 +167,26 @@ def factor_configs(configs: pd.DataFrame, levels=('L1',), orders=('flip',), para
 
 def build_manifest(cfg, modset: ModalitySet, ad: pd.DataFrame, slots: Dict[str, pd.DataFrame],
                    donor_plan_dir: str = None, strategies=None, max_order: int = None, factors: bool = True,
-                   verbose=True) -> Manifest:
-    """Tiers, folds, donors (reused from saved plans when they match) and every configuration, for one set."""
+                   verbose=True, recipients_from: str = None) -> Manifest:
+    """Tiers, folds, donors (reused from saved plans when they match) and every configuration, for one set.
+    recipients_from: a cohort folder (e.g. gs://<bucket>/v1/cohort/<set>) whose recipients each tier is limited
+    to; its folds must come out identical, else this raises."""
     strategies = [s.name for s in resolve(strategies or cfg.strategies)]
     max_order = check_order(max_order or cfg.max_order, modset.k)
     missing = set(modset.mods) - set(slots)
     if missing:
         raise ValueError(f'{modset.name}: no slot table for {sorted(missing)}')
     slots = {m: slots[m] for m in modset.mods}
-    cohorts = {lv: TierCohort(ad, lv, slots, n_splits=cfg.n_splits) for lv in cfg.levels}
+    prior = {lv: fsio.read_parquet(f'{recipients_from}/cohort_{lv}.parquet')[['stay_id', 'fold']]
+             for lv in cfg.levels} if recipients_from else {}
+    cohorts = {lv: TierCohort(ad, lv, slots, n_splits=cfg.n_splits,
+                              only=prior[lv].stay_id if recipients_from else None) for lv in cfg.levels}
+    for lv, p in prior.items():
+        got = cohorts[lv].table.set_index('stay_id').fold
+        want = p.set_index('stay_id').fold
+        if set(got.index) != set(want.index) or not (got.reindex(want.index) == want).all():
+            raise ValueError(f'{lv}: recipients or folds differ from {recipients_from} '
+                             f'({len(set(want.index) - set(got.index))} of its recipients have no record here)')
     plan_path = lambda lv: f'{donor_plan_dir}/donor_plan_{modset.name}_{lv}.csv' if donor_plan_dir else None
     plans = {lv: DonorPlan(c, cfg.n_draws, path=plan_path(lv), verbose=verbose) for lv, c in cohorts.items()}
     configs = pd.concat([build_configs(c, plans[lv], strategies, max_order, draws=cfg.n_draws)
@@ -186,6 +198,8 @@ def build_manifest(cfg, modset: ModalitySet, ad: pd.DataFrame, slots: Dict[str, 
                 levels=list(cfg.levels), strategies=strategies, max_order=max_order, n_splits=cfg.n_splits,
                 n_draws=cfg.n_draws, n_draws_model=cfg.n_draws_model,
                 donor_plans_from={lv: plan_path(lv) for lv in cohorts} if donor_plan_dir else {},
+                slot_rules=dict(cxr_slot=cfg.cxr_slot, cxr_note=cfg.cxr_note),
+                recipients_from=recipients_from or '',
                 created=datetime.now(timezone.utc).isoformat(timespec='seconds'),
-                hash=Manifest.digest(configs, cohorts))
+                hash=Manifest.digest(configs, cohorts, dict(cxr_slot=cfg.cxr_slot, cxr_note=cfg.cxr_note)))
     return Manifest(modset, cohorts, plans, configs, meta)
