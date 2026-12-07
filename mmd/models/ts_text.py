@@ -14,11 +14,10 @@ records were regenerated under the same names.
 for now: ~10k tokens per ECG, ~25x the cost.)
 Vitals are the hourly grid (every hourly value), labs Zifan's clinical_text lines, the report as written.
 
-Built on Zifan's TextLLMAdapter (loading, batching, readouts unchanged); only the prompt differs, and it comes from
-series_prompts.text, so prompts.py and every existing model's prompt stay as they are. No mean swap (there is no
-encoder output to replace).
+Built on Zifan's TextLLMAdapter (loading, batching, readouts unchanged); only the prompt differs: prompts.section_text,
+the layout ChatTS reads, with every section written out. No mean swap (there is no encoder output to replace).
 """
-from .. import series_prompts as SP
+from .. import prompts
 from .base import Sample, register
 from .series_text import ecg_machine_text, ecg_raw_text, vitals_grid
 from .text_llm import TextLLMAdapter
@@ -36,11 +35,11 @@ class TextSeriesLLM(TextLLMAdapter):
         e = sample.signals.get('e')
         ecg = None if e is None else ECG_TEXT[self.ecg_text](e)
         return {'e': ecg, 'v': vitals_grid(sample.signals.get('v')),
-                'l': SP.labs_body(sample.signals['l']) if 'l' in sample.signals else None, 'n': sample.report}
+                'l': prompts.labs_body(sample.signals['l']) if 'l' in sample.signals else None, 'n': sample.report}
 
     def messages(self, sample: Sample):
-        msgs = [{'role': 'user', 'content': SP.text(blocks=self.blocks(sample), order=sample.order,
-                                                    para=sample.para)}]
+        msgs = [{'role': 'user', 'content': prompts.section_text(blocks=self.blocks(sample), order=sample.order,
+                                                                 para=sample.para)}]
         if self.system:
             msgs.insert(0, {'role': 'system', 'content': self.system})
         return msgs

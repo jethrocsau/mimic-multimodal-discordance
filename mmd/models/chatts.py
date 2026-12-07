@@ -5,7 +5,7 @@ to the LLM width, and the patch embeddings are spliced into the token sequence a
 length, min, max and first / last values as text just before the placeholder, so absolute values reach the LLM as
 text while the shape goes through the encoder.
 
-What it is given (the same records as the OpenTSLM models; prompt from series_prompts.text, not prompts.py):
+What it is given (the same records as the OpenTSLM models; prompt from prompts.section_text):
     e  ECG      the 12 leads as 12 series, 100 Hz x 10 s (data.prepare, gaps filled), in mV: 125 patches each
     v  vitals   one series per charted channel, hourly (gaps filled, never-charted channels left out)
     l  labs     text (Zifan's clinical_text lines)
@@ -25,7 +25,7 @@ import dataclasses
 
 import numpy as np
 
-from .. import series_prompts as SP
+from .. import prompts
 from .base import Adapter, ReadoutSpec, Sample, register
 from .clinical_text import VITAL_NAMES, nice
 from .hf_vlm import _hooks, readouts_from_generate, yes_no_ids
@@ -100,9 +100,9 @@ class ChatTS8B(Adapter):
     def user_text(self, sample: Sample) -> str:
         ser = self.series_list(sample)
         labels = {m: [lab for mm, lab, _ in ser if mm == m] for m in ('e', 'v')}
-        blocks = {'l': SP.labs_body(sample.signals['l']) if 'l' in sample.signals else None, 'n': sample.report}
-        return SP.text(blocks=blocks, series=labels, order=sample.order, para=sample.para).replace(SP.TS_MARK,
-                                                                                                    TS_TOKEN)
+        blocks = {'l': prompts.labs_body(sample.signals['l']) if 'l' in sample.signals else None, 'n': sample.report}
+        return prompts.section_text(blocks=blocks, series=labels, order=sample.order,
+                                    para=sample.para).replace(prompts.SIGNAL_MARK, TS_TOKEN)
 
     def prompt(self, sample: Sample) -> str:
         msgs = [{'role': 'user', 'content': self.user_text(sample)}]

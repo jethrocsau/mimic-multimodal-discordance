@@ -6,9 +6,10 @@ AnswerExtractor (SP path), MeanEncoder (SP). It writes yes_probability, prompt_l
 the last prompt position, "Answer:"), answer_mean_state and answer_text; the notebook-era chunks stored
 p_yes / ans_last / ans_emb / answer, renamed on load (`keymap` and store.NOTEBOOK_KEYS).
 
-The prompt is this model's own (the one its stored records used), not the shared wording in prompts.py:
+The prompt is this model's own (the one its stored records used), not the shared layouts in prompts.py:
 the report sits in the clinical-context block, BEFORE the series. So `~order=flip` moves the report after the
 series (into the post-prompt), and `~para=k` swaps in prompts.QUESTIONS[k] (k = 0 is the notebook question).
+FusedPromptBuilder writes the ECG / note records; SeriesPromptBuilder, in the same style, those with vitals or labs.
 
 Differences from the notebook pass, both numerical only:
   - one record per forward by default; `perturb --batch 4` left-pads batches as the notebook did. Either way new
@@ -25,7 +26,7 @@ import dataclasses
 
 import numpy as np
 
-from .. import fsio, prompts, series_prompts
+from .. import fsio, prompts
 from .base import Adapter, ReadoutSpec, Sample, register
 
 
@@ -92,6 +93,69 @@ class FusedPromptBuilder:
         return {"pre_prompt": pre, "time_series_text": texts,
                 "time_series": [ts[i] for i in range(len(texts))] if kind == "sp" else ts,
                 "post_prompt": post}
+
+
+class SeriesPromptBuilder:
+    """The prompt for records with vitals and / or labs, in FusedPromptBuilder's layout and wording style (expert
+    line, clinical context, task, question, instructions; the series with their labels; the post-prompt ending in
+    "Answer:") and with its sample() contract (pre_prompt, time_series_text, time_series, post_prompt). The ECG leads
+    keep FusedPromptBuilder's label; each charted vitals channel is one more series with its own label (raw mean /
+    std quoted, as for the leads). `flip` moves the text blocks (labs, report) after the series, into the
+    post-prompt."""
+    ECG_LABEL = FusedPromptBuilder.LABEL
+    VITAL_LABEL = "This is the {name} vital sign ({unit}), hourly over {hours} h, it has mean {mean:.4f} and std {std:.4f}:"
+    DATA = {'e': 'the ECG data', 'v': 'the vital signs', 'l': 'the laboratory results', 'n': 'the report'}
+    UNITS = {'degF': '°F'}
+
+    def sample(self, ecg=None, vitals=None, labs=None, report=None, kind='sp', question=None, flip=False) -> dict:
+        """ecg / vitals: prepared Bundles (z-scored, gaps filled; vitals without never-charted channels) or None;
+        labs: prompts.labs_body() text or None."""
+        import torch
+
+        from .clinical_text import VITAL_NAMES, nice
+        have = [m for m, x in (('e', ecg), ('v', vitals), ('l', labs), ('n', report)) if x is not None and
+                (not isinstance(x, str) or x)]
+        ctx = 'ICU admission.'
+        if 'e' in have:
+            ctx += ' 12-lead ECG clinical recording. Signal quality: adequate for analysis.'
+        text_blocks = []
+        if labs:
+            text_blocks.append(f'{prompts.HEADER["l"]}:\n{labs}')
+        if report:
+            text_blocks.append(f'{prompts.HEADER["n"]}:\n{report}')
+        block = f'Clinical Context: {ctx}'
+        if text_blocks and not flip:
+            block += '\n\n' + '\n\n'.join(text_blocks)
+        data = prompts.listing([self.DATA[m] for m in have])
+        pre = (f"{prompts.section_expert_line(have)}\n\n{block}\n\nYour task is to examine {data} and answer the "
+               f"following question:\n\nQuestion: {question or prompts.QUESTIONS[0]}\n\n"
+               f"{prompts.DIRECT.rsplit(chr(10), 1)[0]}")
+        post = (f"Based on your analysis of {data}, provide your answer.\n"
+                f"Respond with exactly one word, Yes or No.\n\nAnswer:")
+        if text_blocks and flip:
+            post = '\n\n'.join(text_blocks) + '\n\n' + post
+        texts, rows = [], []
+        if ecg is not None:
+            for i, n in enumerate(ecg.names):
+                texts.append(self.ECG_LABEL.format(name=n, mean=ecg.mean[i], std=ecg.std[i]))
+                rows.append(ecg.values[i])
+        if vitals is not None:
+            units = vitals.units or [''] * len(vitals.names)
+            for i, n in enumerate(vitals.names):
+                texts.append(self.VITAL_LABEL.format(name=nice(n, VITAL_NAMES).lower(),
+                                                     unit=self.UNITS.get(units[i], units[i]),
+                                                     hours=vitals.values.shape[1], mean=vitals.mean[i],
+                                                     std=vitals.std[i]))
+                rows.append(vitals.values[i])
+        rows = [torch.from_numpy(np.ascontiguousarray(r, dtype=np.float32)) for r in rows]
+        if kind == 'sp':
+            ts = rows
+        elif rows:                               # Flamingo: one (K, L) tensor, shorter series zero-padded
+            L = max(len(r) for r in rows)
+            ts = torch.stack([torch.nn.functional.pad(r, (0, L - len(r))) for r in rows])
+        else:                                    # no series at all: a dummy no media token points to
+            ts = torch.zeros(1, 4)
+        return {'pre_prompt': pre, 'time_series_text': texts, 'time_series': ts, 'post_prompt': post}
 
 
 @register
@@ -200,7 +264,7 @@ class OpenTSLMSP(Adapter):
 
     @staticmethod
     def multi(sample: Sample) -> bool:
-        """Records with vitals or labs take series_prompts.OpenTSLMSeriesBuilder; the rest keep FusedPromptBuilder."""
+        """Records with vitals or labs take SeriesPromptBuilder; the rest keep FusedPromptBuilder."""
         return 'v' in sample.signals or 'l' in sample.signals
 
     def _vitals(self, bundle):
@@ -239,10 +303,9 @@ class OpenTSLMSP(Adapter):
                 raise RuntimeError('mean record outside inject_mean()')
             e = dataclasses.replace(e, mean=self.stat_mean, std=self.stat_std, info=dict(n_nan=0))
         v = self._vitals(sample.signals.get('v'))
-        labs = series_prompts.labs_body(sample.signals['l']) if 'l' in sample.signals else None
-        d = series_prompts.OpenTSLMSeriesBuilder().sample(e, v, labs, sample.report, self.kind,
-                                                         question=prompts.QUESTIONS[sample.para],
-                                                         flip=sample.order == 'flip')
+        labs = prompts.labs_body(sample.signals['l']) if 'l' in sample.signals else None
+        d = SeriesPromptBuilder().sample(e, v, labs, sample.report, self.kind,
+                                         question=prompts.QUESTIONS[sample.para], flip=sample.order == 'flip')
         d['series_mods'] = ['e'] * (len(e.names) if e is not None else 0) + ['v'] * (len(v.names) if v is not None else 0)
         return d
 
