@@ -44,6 +44,7 @@ BENCHMARK_CLF = 'Logistic regression'          # the prefusion sources' classifi
 # `encoder_readout` attribute takes precedence over this table.
 ENCODER_READOUT = {
     'opentslm-sp': 'ECG projector mean', 'opentslm-sp-gemma': 'ECG projector mean',
+    'opentslm-sp-gemma-rpad': 'ECG projector mean',
     'opentslm-sp-3b': 'ECG projector mean', 'opentslm-flamingo': 'series media mean',
     'opentslm-flamingo-gemma': 'series media mean', 'opentslm-flamingo-3b': 'series media mean',
     'chatts-8b': 'ECG series encoder mean', 'gemma3-4b': 'signal projector mean',
