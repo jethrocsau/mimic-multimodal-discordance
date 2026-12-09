@@ -3,7 +3,8 @@ a two-modality set with modalities first and second (common.pair: the note first
 w on a grid gives a late fusion w * first-only + (1 - w) * second-only with a discordance sensitivity (DS) when each
 patient's first modality is swapped for that of a patient with the opposite outcome; the model's weight w-hat is the w
 at which the late fusion's DS equals the model's. Its excess weight is w-hat - 0.5 (balanced: the equal-weight late
-fusion) or w-hat minus the weight at which the stacked late fusion meets the same curve (weighted). A weight is read
+fusion) or w-hat minus the weight at which the stacked late fusion meets the same curve (weighted); its excess DS is the
+model's DS minus the balanced late fusion's (the curve at 0.5) or minus the stacked late fusion's. A weight is read
 only when the curve's DS at w = 0, 0.5 and 1 rises from one to the next in the full sample and in at least 97.5% of
 the bootstrap resamples. The weight read from a swap of the second modality instead is reported as a check. Reads the
 saved per-stay scores; 95% intervals by outcome-stratified stay bootstrap, resampling the curve and the model together.
@@ -47,14 +48,15 @@ def one(cfg, model: str, modset: str, state: str, level: str, n_boot: int, ws: n
         curve = fusion_curve(y[i], a[i], b[i], ws, **{k: v[i] for k, v in cf.items()})
         return curve, ds(y[i], s.joint[i], s.joint_cf[mod][i]), ds(y[i], s.wbench[i], s.wbench_cf[mod][i])
 
+    half = int(np.flatnonzero(np.isclose(ws, .5))[0])
     full = {sw: measure(np.arange(len(y)), sw) for sw in swaps}
     curves = [dict(modset=modset, model=model, swap=sw, w=w, ds=d) for sw, (c, _, _) in full.items()
               for w, d in zip(ws, c)]
     boot = []
     for i in boot_index(y, n_boot):
         c, dm, dst = measure(i, 'first')
-        boot.append((identifiable(ws, c), read_w(ws, c, dm), read_w(ws, c, dst)))
-    ok_b, wh_b, wst_b = (np.array(v) for v in zip(*boot))
+        boot.append((identifiable(ws, c), read_w(ws, c, dm), read_w(ws, c, dst), dm - c[half], dm - dst))
+    ok_b, wh_b, wst_b, xb_b, xw_b = (np.array(v) for v in zip(*boot))
     c, dm, dst = full['first']
     ok = identifiable(ws, c) and ok_b.mean() >= IN_ORDER
     na = lambda v: float(v) if ok else np.nan
@@ -69,6 +71,9 @@ def one(cfg, model: str, modset: str, state: str, level: str, n_boot: int, ws: n
                excess_balanced=na(wh - .5), excess_balanced_lo=ci(wh_b - .5)[0], excess_balanced_hi=ci(wh_b - .5)[1],
                excess_weighted=na(wh - wst), excess_weighted_lo=ci(wh_b - wst_b)[0],
                excess_weighted_hi=ci(wh_b - wst_b)[1],
+               excess_ds_balanced=dm - c[half], excess_ds_balanced_lo=np.nanpercentile(xb_b, 2.5),
+               excess_ds_balanced_hi=np.nanpercentile(xb_b, 97.5), excess_ds_weighted=dm - dst,
+               excess_ds_weighted_lo=np.nanpercentile(xw_b, 2.5), excess_ds_weighted_hi=np.nanpercentile(xw_b, 97.5),
                ds_second_swap=dms, w_hat_second_swap=wh_s, w_hat_difference=wh_s - wh if ok else np.nan)
     return row, curves
 

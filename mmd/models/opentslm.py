@@ -11,6 +11,12 @@ the report sits in the clinical-context block, BEFORE the series. So `~order=fli
 series (into the post-prompt), and `~para=k` swaps in prompts.QUESTIONS[k] (k = 0 is the notebook question).
 FusedPromptBuilder writes the ECG / note records; SeriesPromptBuilder, in the same style, those with vitals or labs.
 
+Padding: OpenTSLM's pad_and_apply_batch tokenizes the prompt's text segments together and keeps the first `length`
+tokens of each, which is right only when the tokenizer pads on the right. Llama 3.2's does; Gemma 3's pads on the left,
+so with it every segment shorter than half the longest (the lead labels, the closing "...Answer:") is dropped and the
+prompt ends at the last ECG patch. `padding_side` sets the tokenizer's side at load (None: the tokenizer's own, as
+OpenTSLM ran and as the stored runs used); opentslm-sp-gemma-rpad is the Gemma checkpoint with right padding.
+
 Differences from the notebook pass, both numerical only:
   - one record per forward by default; `perturb --batch 4` left-pads batches as the notebook did. Either way new
     records can differ from stored ones in the last float digits (bf16, and batch composition);
@@ -192,10 +198,17 @@ class OpenTSLMSP(Adapter):
     # use one kernel, so switching a model with stored records means rerunning them. Recorded in the run's
     # manifest (info()['attention']).
     attn = 'eager'
+    # Side the tokenizer pads text segments on: None keeps the tokenizer's own (OpenTSLM's behaviour, every stored
+    # run); 'right' is what pad_and_apply_batch assumes (see the module docstring). Recorded in the run's manifest
+    # when set.
+    padding_side = None
 
     @classmethod
     def info(cls) -> dict:
-        return dict(super().info(), attention=cls.attn)
+        d = dict(super().info(), attention=cls.attn)
+        if cls.padding_side:
+            d['padding_side'] = cls.padding_side
+        return d
 
     def _set_attention(self, lm):
         """Switch the HF language model (unwrapping a LoRA wrapper) to `attn`; returns the kernel now in use."""
@@ -216,6 +229,8 @@ class OpenTSLMSP(Adapter):
         self.model.eval()
         self.attention = self._set_attention(self.model.llm)
         self.tok = self.model.tokenizer
+        if self.padding_side:
+            self.tok.padding_side = self.padding_side
         first = lambda s: self.tok.encode(s, add_special_tokens=False)[0]
         yes = {first(s) for s in (" Yes", " yes", "Yes", "yes")}
         no = {first(s) for s in (" No", " no", "No", "no")}
@@ -228,7 +243,8 @@ class OpenTSLMSP(Adapter):
     def describe(self):
         d = lambda ids: [self.tok.decode([i]) for i in ids]
         return dict(yes_ids=self.yes_ids, yes=d(self.yes_ids), no_ids=self.no_ids, no=d(self.no_ids),
-                    kind=self.kind, projector=type(self.model.projector).__name__, attention=self.attention)
+                    kind=self.kind, projector=type(self.model.projector).__name__, attention=self.attention,
+                    padding_side=self.tok.padding_side)
 
     @classmethod
     def mean_modalities(cls):
@@ -511,7 +527,10 @@ class OpenTSLMSP(Adapter):
 class OpenTSLMSPGemma(OpenTSLMSP):
     """The same SP pipeline on OpenTSLM's Gemma-3-1B ECG checkpoint (base google/gemma-3-1b-pt: accept its terms
     on Hugging Face first). No legacy run: every record is generated, and the ECG projector mean comes from its own
-    records. No Flamingo lookup (OpenTSLM's Gemma Flamingo checkpoint has no single-ECG run here)."""
+    records. No Flamingo lookup (OpenTSLM's Gemma Flamingo checkpoint has no single-ECG run here).
+
+    Keeps the Gemma tokenizer's left padding, as OpenTSLM's code runs it: the lead labels and the closing
+    "...Answer:" never reach the model (module docstring). opentslm-sp-gemma-rpad is the corrected run."""
     name = 'opentslm-sp-gemma'
     hf_id = 'OpenTSLM/gemma-3-1b-pt-ecg-sp'
     base_llm = 'google/gemma-3-1b-pt'
@@ -521,6 +540,15 @@ class OpenTSLMSPGemma(OpenTSLMSP):
     lookups = [('ECG projector mean', 'pre-fusion', 'projector_mean', 'sp-prefix')]
     note_blind = ('ECG projector mean',)
     store_prefix = True
+
+
+@register
+class OpenTSLMSPGemmaRightPad(OpenTSLMSPGemma):
+    """opentslm-sp-gemma with the tokenizer padding on the right, so every text segment of the prompt (the lead
+    labels and the closing "...Answer:") reaches the model, as pad_and_apply_batch assumes. It writes to its own run
+    folder, separate from the left-padding run."""
+    name = 'opentslm-sp-gemma-rpad'
+    padding_side = 'right'
 
 
 @register

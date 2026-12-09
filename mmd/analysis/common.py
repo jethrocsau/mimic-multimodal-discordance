@@ -37,7 +37,7 @@ ANSWER_CLF = 'no probe (answer log-odds)'     # the clf of the answer frame (its
 def clf_of(state: str, cfg=None) -> str:
     """The classifier a state's early fusion is read with: none for 'output', else cfg.probe_clf (default LR)."""
     return ANSWER_CLF if state == 'output' else (getattr(cfg, 'probe_clf', None) or LR)
-ORDER = {'ecg_notes': ['chatts-8b', 'opentslm-flamingo', 'opentslm-flamingo-gemma', 'opentslm-sp', 'opentslm-sp-gemma'],
+ORDER = {'ecg_notes': ['chatts-8b', 'opentslm-flamingo', 'opentslm-flamingo-gemma', 'opentslm-sp'],
          'cxr_notes': ['llava-med', 'gemma3-4b', 'llama3.2-vision-11b', 'qwen2.5-vl-7b']}
 LABEL = {'chatts-8b': 'ChatTS-8B', 'opentslm-flamingo': 'TSLM-Flamingo (Llama)',
          'opentslm-flamingo-gemma': 'TSLM-Flamingo (Gemma)', 'opentslm-sp': 'TSLM-SP (Llama)',
@@ -47,7 +47,7 @@ SET_LABEL = {'ecg_notes': 'ECG + note', 'cxr_notes': 'CXR + note'}
 SET_COLOUR = {'ecg_notes': '#e8a317', 'cxr_notes': '#8a5cc2'}
 EXTRA_SET_COLOURS = ('#2a9d8f', '#d1495b', '#6c757d', '#3d5a80')
 NAME = {**MOD_NAMES, 'x': 'X-ray'}             # how figures name a modality
-TWINS = (('opentslm-flamingo', 'opentslm-sp'), ('opentslm-flamingo-gemma', 'opentslm-sp-gemma'))
+TWINS = (('opentslm-flamingo', 'opentslm-sp'),)
 
 
 def label(model: str) -> str:

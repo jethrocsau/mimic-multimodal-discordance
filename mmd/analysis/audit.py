@@ -32,7 +32,7 @@ from sklearn.metrics import roc_auc_score, roc_curve
 
 from .. import fsio
 from . import discordance as DC
-from .common import (LR, STATES, Saved, auroc_ci, boot_index, ds, fusion_curve, identifiable, label, mod_name,
+from .common import (LR, STATES, Saved, clf_of, auroc_ci, boot_index, ds, fusion_curve, identifiable, label, mod_name,
                      models as set_models, paired_ci, pair, place_labels, free_corner, read_w, regression_share,
                      set_colour, set_label, stacked, style, tier_folds, w_grid)
 from .probe import default_classifiers
@@ -44,12 +44,21 @@ def log(*a):
     print(time.strftime('%H:%M:%S'), *a, flush=True)
 
 
+def probe_clf(cfg, state: str) -> str:
+    """The classifier the nested probes are refitted with: cfg.probe_clf, or logistic regression for the 'output'
+    state, whose answer log-odds are recalibrated rather than probed."""
+    return LR if state == 'output' else clf_of(state, cfg)
+
+
 def cache_dir(cfg, state: str) -> str:
-    """<zoo>/audit_cache/[<late fusion>/]<state>[_pca<width>]: the late fusion when it is not prefusion, and the
-    probes' PCA width when they use one, so caches of other settings are never read."""
+    """<zoo>/audit_cache/[<late fusion>/]<state>[_pca<width>][_<classifier>]: the late fusion when it is not
+    prefusion, the probes' PCA width when they use one and the classifier when it is not logistic regression, so
+    caches of other settings are never read."""
     late = getattr(cfg, 'late_fusion', 'prefusion')
     pca = f'_pca{cfg.pca_dim}' if getattr(cfg, 'pca_dim', 0) else ''
-    return f'{cfg.zoo_dir()}/audit_cache/{"" if late == "prefusion" else late + "/"}{state}{pca}'
+    clf = probe_clf(cfg, state)
+    tag = '' if clf == LR else '_' + clf.lower().replace(' ', '-')
+    return f'{cfg.zoo_dir()}/audit_cache/{"" if late == "prefusion" else late + "/"}{state}{pca}{tag}'
 
 
 def cache_path(cfg, model: str, modset: str, state: str) -> str:
@@ -69,11 +78,12 @@ def nested(cfg, zoo, model: str, modset: str, state: str, stays: set, level: str
     if not fsio.exists(path):
         other = ([cache_path(cfg, model, modset, s) for s in STATES if s != state]   # prefusion: state-free probes
                  if getattr(cfg, 'late_fusion', 'prefusion') == 'prefusion' else [])
-        _compute(zoo, model, modset, state, stays, level, next((p for p in other if fsio.exists(p)), None), path)
+        _compute(zoo, model, modset, state, stays, level, next((p for p in other if fsio.exists(p)), None), path,
+                 probe_clf(cfg, state))
     return fsio.read_parquet(path)
 
 
-def _compute(zoo, model, modset, state, stays, level, reuse, path):
+def _compute(zoo, model, modset, state, stays, level, reuse, path, clf=LR):
     t0 = time.time()
     d = zoo.discordance_data(model, modset, [level])
     tier = d.tiers[level]
@@ -95,7 +105,11 @@ def _compute(zoo, model, modset, state, stays, level, reuse, path):
         Xn = d.readout(d.prompt_spec, sorted(set(on) | set(cf.donor_only.dropna())))
         Xs = d.encoder(sorted(set(os_)))
     log(f'{model}: loaded in {(time.time() - t0) / 60:.1f} min')
-    make = DC.probe_estimator(LR, default_classifiers()[LR], zoo.cfg.pca_dim)
+    clfs = default_classifiers()
+    if clf not in clfs:
+        raise ValueError(f'probe classifier {clf!r} is not available: {sorted(clfs)}')
+    log(f'{model}: nested probes with {clf}')
+    make = DC.probe_estimator(clf, clfs[clf], zoo.cfg.pca_dim)
     st = np.array(sorted(set(ref.index) & set(on.index) & set(os_.index)))
     f_all = tier.folds.loc[st].to_numpy()
     out = []
@@ -446,8 +460,6 @@ def report(cfg, modsets: Iterable[str], out: str, state: str, compute: bool = Tr
     """Compute the nested scores not yet cached (unless not `compute`; from each set's own cohort version,
     cfg.cohort_of), then evaluate every set whose models are all cached -> <out>/audit.csv, audit_folds.csv,
     audit_curves.csv, audit_stats.csv, fig3a_balanced.png, fig3b_weighted.png, figS4_selection.png."""
-    if getattr(cfg, 'probe_clf', LR) != LR:
-        raise ValueError(f'the audit refits logistic-regression probes; probe_clf is {cfg.probe_clf!r}')
     tabs = []
     for ms in modsets:
         ms_models = set_models(ms, models, cfg)
@@ -472,7 +484,7 @@ def report(cfg, modsets: Iterable[str], out: str, state: str, compute: bool = Tr
     st = stats(t, pf)
     for d, name in ((t, 'audit'), (pf, 'audit_folds'), (cv, 'audit_curves'), (st, 'audit_stats')):
         fsio.write_csv(d, f'{out}/{name}.csv')
-    clf = getattr(cfg, 'probe_clf', LR)
+    clf = probe_clf(cfg, state)
     for draw, b, name in ((chart, 'balanced', 'fig3a_balanced'), (chart, 'weighted', 'fig3b_weighted'),
                           (chart_selection, 'balanced', 'figS4_selection')):
         fig = draw(t, st, b, clf)

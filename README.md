@@ -17,7 +17,8 @@ justifies?
 | [`download/`](download/) | downloads the files on that list from PhysioNet and checks them against PhysioNet's checksums |
 | [`mmd/`](mmd/) | the experiment, as a Python package and the `mmd` command line: perturbed inputs, model runs, analysis and figures |
 | [`notebooks/`](notebooks/) | loads the result tables and draws the discordance charts |
-| [`modality_eda/`](modality_eda/) | exploratory notebooks per modality |
+| [`modality_eda/`](modality_eda/) | exploratory notebooks per modality, the cohort summary, and the scripts of the synthetic checks ([`modality_eda/synthetic/`](modality_eda/synthetic/)) |
+| `data/` | local outputs, not tracked: the synthetic checks write their simulated runs and figures to `data/synthetic/` |
 
 ## How mmd works
 
@@ -161,6 +162,29 @@ uv run mmd analyze                           # Figures 1-3, S1-S5, and the setti
 ```
 On the GPU machine always use `uv run --no-sync`, so the model packages are kept. `mmd --help` lists every command,
 and `MMD_RESULTS_RUN=<name>` writes a re-analysis to its own results folder.
+
+## Synthetic checks
+
+The scripts in `modality_eda/synthetic/` test M-BLEND on simulated data, where the right answer is known, and write
+their outputs to `data/synthetic/`. They use no MIMIC data, and they read ŵ with the study's own estimator
+(`mmd.analysis.common`, and the study's probe). `data/` is not tracked, so the outputs stay local.
+
+| script | what it does | where to run |
+|---|---|---|
+| `recovery.py` | simulated models with a set weight: is the weight recovered through the probes, and what happens when the model is not a late fusion or one modality is weak | many cores (VM) |
+| `trained_fusion.py` | trained black boxes: a small early-fusion network, trained then frozen, with a modality bias set in its fusion layer (`attention`), learned by dropping the ECG (`corrupt`) or the note (`corrupt_note`) in a share of training stays, or put in the encoding as a control (`shared`); ŵ from its hidden states against the network's own white-box share | many cores (VM), about 2 minutes on 30 |
+| `figures.py` | two figures from `trained_fusion_runs.csv`: `fig_synthetic_blackbox` (how each modality is generated, and the bias M-BLEND recovers against the bias set in the black box's fusion) and `fig_synthetic_curves` (each network's equivalence curve, the black box's own DS and the recovered ŵ, per cohort and weight) | laptop, seconds |
+| `illustrate.py` | one simulated cohort, step by step: evidence by outcome, the weight, the note swap, the probes, the curve (`figS_synthetic_data`) | laptop, seconds |
+| `summarise.py` | table and figure of the `recovery.py` sweep | laptop, seconds |
+
+```bash
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+uv run python modality_eda/synthetic/trained_fusion.py --jobs 30     # -> data/synthetic/trained_fusion_runs.csv
+uv run python modality_eda/synthetic/figures.py                      # -> data/synthetic/fig_synthetic_blackbox, fig_synthetic_curves (.pdf / .png)
+uv run python modality_eda/synthetic/illustrate.py                   # -> data/synthetic/figS_synthetic_data.pdf / .png
+uv run python modality_eda/synthetic/recovery.py --jobs 30 && uv run python modality_eda/synthetic/summarise.py
+```
+Every run is seeded from its settings, so a rerun gives the same rows. Everything in `data/synthetic/` is simulated.
 
 ## Data use
 
