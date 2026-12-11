@@ -42,6 +42,7 @@ MODULES = {'llava-med': 'llava_med', 'gemma3-4b': 'gemma', 'qwen2.5-vl-7b': 'qwe
            'llama3.1-8b-tsfeat': 'ts_text', 'qwen3-8b-tsfeat': 'ts_text',
            'llama3.2-vision-11b': 'llama_vision',
            'internvl3-8b': 'internvl',
+           'huatuogpt-vision-7b': 'huatuo_vision',
            'llama3.1-8b': 'text_llm'}   # model name -> module under mmd.models
 
 
