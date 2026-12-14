@@ -46,7 +46,8 @@ def scatter(ax, d, x, y, title, xlabel, ylabel, ref=None, identity=False) -> dic
     c = np.polyfit(d[x], d[y], 1)
     xs = np.array([d[x].min(), d[x].max()])
     ax.plot(xs, np.polyval(c, xs), color='#333333', lw=1, zorder=2)
-    style(ax, f'{title}\nρ = {st["rho"]:+.2f} (p = {st["p"]:.3f}), leave one out [{st["loo_min"]:+.2f}, '
+    sig = 'significant' if st['p'] < .05 else 'not significant'
+    style(ax, f'{title}\nρ = {st["rho"]:+.2f} (p = {st["p"]:.3f}, {sig}), leave one out [{st["loo_min"]:+.2f}, '
               f'{st["loo_max"]:+.2f}]', fontsize=7.5)
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)

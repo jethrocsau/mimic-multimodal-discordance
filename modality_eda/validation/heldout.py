@@ -8,9 +8,14 @@ each modality set:
     model AUROC, calls agree                x = Δw_1/2 = w-hat - 0.5   expected 0   (control)
     early - late fusion gap, calls agree    x = Δw_1/2 = w-hat - 0.5   expected 0   (control)
     note weight without swaps               x = w-hat                 expected +   (all held-out patients, real inputs)
+    model AUROC, all patients               x = Δw_1/2 = w-hat - 0.5   (no vote: the effect is diluted)
+    early - late fusion gap, all patients   x = Δw_1/2 = w-hat - 0.5   (no vote)
+
+The first four use only the held-out patients of one vote group (the other models' consensus note-only and
+signal-only calls); the last three use every held-out patient.
 
     python modality_eda/validation/heldout.py --cohort v2 [--state answer|prompt|output] [--out DIR]
-    -> heldout.csv, heldout_models.csv, heldout.png
+    -> heldout.csv, heldout_models.csv, heldout.png (summary), heldout_vote_vs_all.png (vote subset vs all patients)
 """
 import argparse
 
@@ -28,11 +33,13 @@ TESTS = [  # (name, x, y, expected sign)
     ('model AUROC, calls agree', 'excess_balanced', 'auroc_agree', '0'),
     ('early - late fusion gap, calls agree', 'excess_balanced', 'gap_balanced_agree', '0'),
     ('note weight without swaps', 'w_hat', 'first_share_real', '+'),
+    ('model AUROC, all patients', 'excess_balanced', 'auroc_all', '-'),
+    ('early - late fusion gap, all patients', 'excess_balanced', 'gap_balanced_all', '-'),
 ]
 COLUMNS = ['modset', 'model', 'w_hat', 'excess_balanced', 'excess_weighted', 'auroc_misleading',
            'auroc_late_balanced_misleading', 'gap_balanced_misleading', 'gap_weighted_misleading', 'auroc_agree',
-           'gap_balanced_agree', 'first_share_real', 'first_share_real_lo', 'first_share_real_hi', 'n_misleading',
-           'n_agree']
+           'gap_balanced_agree', 'auroc_all', 'gap_balanced_all', 'first_share_real', 'first_share_real_lo',
+           'first_share_real_hi', 'n_all', 'n_misleading', 'n_agree']
 
 
 def tests(a: pd.DataFrame) -> pd.DataFrame:
@@ -42,7 +49,7 @@ def tests(a: pd.DataFrame) -> pd.DataFrame:
 
 def chart(a: pd.DataFrame):
     """a-c: only the held-out patients of one vote group (a subset); d: every held-out patient."""
-    fig, ax = plt.subplots(2, 2, figsize=(9, 7.9))
+    fig, ax = plt.subplots(2, 2, figsize=(10, 7.9))
     xl = 'note bias $\\Delta w_{1/2} = \\hat w - 1/2$ (training folds)'
     scatter(ax[0, 0], a, 'excess_balanced', 'auroc_misleading', 'a  VOTE SUBSET, note misleads: model AUROC', xl,
             'model AUROC', ref=.5)
@@ -64,6 +71,31 @@ def chart(a: pd.DataFrame):
     return fig
 
 
+def chart_vote_vs_all(a: pd.DataFrame):
+    """Columns: the vote subset where the note misleads (left) and all held-out patients (right); rows: the model's
+    AUROC and its early - late fusion gap. Shows that the vote isolates the patients where the bias does harm."""
+    fig, ax = plt.subplots(2, 2, figsize=(10, 7.9))
+    xl = 'note bias $\\Delta w_{1/2} = \\hat w - 1/2$ (training folds)'
+    gap = 'AUROC: model − its late fusion'
+    scatter(ax[0, 0], a, 'excess_balanced', 'auroc_misleading', 'a  VOTE SUBSET, note misleads: model AUROC', xl,
+            'model AUROC', ref=.5)
+    scatter(ax[0, 1], a, 'excess_balanced', 'auroc_all', 'b  ALL held-out patients (no vote): model AUROC', xl,
+            'model AUROC', ref=.5)
+    scatter(ax[1, 0], a, 'excess_balanced', 'gap_balanced_misleading',
+            'c  VOTE SUBSET, note misleads: early − late fusion gap', xl, gap, ref=0)
+    scatter(ax[1, 1], a, 'excess_balanced', 'gap_balanced_all',
+            'd  ALL held-out patients (no vote): early − late gap',
+            xl, gap, ref=0)
+    ax[0, 0].legend(fontsize=6.5)
+    pct = f'{100 * (a.n_misleading / a.n_all).min():.0f}–{100 * (a.n_misleading / a.n_all).max():.0f}%'
+    fig.text(.01, .005, f'Vote subset: held-out patients whose consensus note call is wrong, signal call right ({pct} '
+             'of the held-out patients, by model). All: every held-out patient of the outer folds, pooled. Gap: model\n'
+             'AUROC minus that of its own balanced late fusion on the same patients (< 0: the early fusion is worse).',
+             fontsize=6.5, color='grey')
+    fig.tight_layout(rect=(0, .04, 1, 1))
+    return fig
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--cohort', default=None, help='cohort version (default from mmd.toml)')
@@ -79,6 +111,7 @@ def main():
     fsio.write_csv(t.round(4), f'{out}/heldout.csv')
     fsio.write_csv(audit[COLUMNS].round(4), f'{out}/heldout_models.csv')
     print('saved', fsio.savefig(chart(audit), f'{out}/heldout.png', dpi=200))
+    print('saved', fsio.savefig(chart_vote_vs_all(audit), f'{out}/heldout_vote_vs_all.png', dpi=200))
     pd.set_option('display.width', 200)
     print(t.round(3).to_string(index=False))
 
