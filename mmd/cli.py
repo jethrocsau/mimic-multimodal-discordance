@@ -488,7 +488,8 @@ def audit(modsets: Optional[str] = SetsOpt, state: Optional[str] = StateOpt, lev
     results/zoo/audit_cache/...) against held-out AUROC on patients whose first / second modality is misleading or
     whose calls agree
     -> results/zoo/<state>/audit.csv, audit_folds.csv, audit_curves.csv, audit_stats.csv, fig3a_balanced.png,
-    fig3b_weighted.png, figS4_selection.png (Figure 3 without the groups' selection on the outcome)."""
+    fig3b_weighted.png (points only; *_bars.png: with intervals, for the supplement), figS4_selection.png (Figure 3
+    without the groups' selection on the outcome)."""
     from .analysis import audit as AU
     cfg, sets, state, level = _analysis(cohort, modsets, state, level)
     AU.report(cfg, sets, _state_out(cfg, out, state), state, compute, _list(models), boot or cfg.n_boot_audit, level,

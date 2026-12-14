@@ -23,6 +23,7 @@ import hashlib
 import os
 import re
 import tempfile
+import threading
 import warnings
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -542,9 +543,12 @@ class EcgLoader:
         if not os.path.exists(dst + '.hea'):
             os.makedirs(d, exist_ok=True)
             for ext in ('.dat', '.hea'):              # header last: its presence marks a complete copy
-                with fsio.open_(record + ext) as f, open(dst + ext + '.part', 'wb') as g:
+                # one temporary file per thread: the prefetch threads often copy the same ECG at once (every record
+                # of a stay reads it), and a shared '.part' name made all but the first rename fail (FileNotFoundError)
+                tmp = f'{dst}{ext}.{os.getpid()}.{threading.get_ident()}.part'
+                with fsio.open_(record + ext) as f, open(tmp, 'wb') as g:
                     g.write(f.read())
-                os.replace(dst + ext + '.part', dst + ext)
+                os.replace(tmp, dst + ext)
         return dst
 
     def _load(self, record) -> Bundle:

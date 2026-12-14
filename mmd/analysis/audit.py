@@ -15,10 +15,12 @@ log-odds on its first-only and second-only log-odds over all held-out patients w
     nested(cfg, zoo, model, modset, state, stays)   the nested scores (cached in <zoo>/audit_cache/...)
     evaluate(cfg, modset, state)                    per model and fold: weights, curves and held-out AUROCs
     stats(t, pf)                                    Spearman correlations of each excess with each held-out measure
-    chart(t, st, baseline)                          Figure 3: one panel per patient group
+    chart(t, st, baseline, bars)                    Figure 3: one panel per patient group (bars: supplement)
+    figures(t, st, clf)                             Figure 3, its version with intervals, Figure S4
     chart_selection(t, st, baseline)                Figure S4: early minus late fusion per group; the real-input share
     report(cfg, modsets, out, state)                -> audit.csv, audit_folds.csv, audit_curves.csv, audit_stats.csv,
-                                                       fig3a_balanced.png, fig3b_weighted.png, figS4_selection.png
+                                                       fig3a_balanced.png, fig3b_weighted.png (and *_bars.png),
+                                                       figS4_selection.png
                                                        (`mmd audit`)
 """
 import time
@@ -284,19 +286,6 @@ def stats(t: pd.DataFrame, pf: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
-# label offsets (points, alignment) for the default models where the default (above right) would overlap
-LABEL_AT = {('misleading', 'gemma3-4b'): (-6, 7, 'right'), ('misleading', 'llava-med'): (6, 7, 'left'),
-            ('misleading', 'opentslm-flamingo'): (-6, -13, 'right'),
-            ('misleading', 'opentslm-flamingo-gemma'): (6, -13, 'left'),
-            ('sig_misleading', 'llama3.2-vision-11b'): (0, -17, 'center'),
-            ('sig_misleading', 'gemma3-4b'): (6, -13, 'left'), ('sig_misleading', 'llava-med'): (6, -13, 'left'),
-            ('sig_misleading', 'opentslm-flamingo'): (-6, -13, 'right'),
-            ('sig_misleading', 'opentslm-flamingo-gemma'): (6, -13, 'left'),
-            ('agree', 'opentslm-flamingo'): (-8, 6, 'right'), ('agree', 'llama3.2-vision-11b'): (0, -17, 'center'),
-            ('agree', 'gemma3-4b'): (0, -17, 'center'), ('agree', 'opentslm-flamingo-gemma'): (6, -13, 'left')}
-STATS_AT = {'misleading': (.98, .97, 'top')}           # where each panel's statistics go; default bottom right
-
-
 def _stats_text(s) -> str:
     txt = (f'ρ = {s.rho:+.2f}  (p = {s.p:.3f}, {int(s.n)} models)\n'
            f'leave one model out: {s.rho_loo_min:+.2f} to {s.rho_loo_max:+.2f}')
@@ -310,16 +299,20 @@ def _stats_box(ax, s, at):
             bbox=dict(boxstyle='round,pad=.3', fc='white', ec='#dddddd'))
 
 
-def _panel(ax, t, x, y, s, xlim, sets, place=None, at=(.98, .03, 'bottom')):
+def _panel(ax, t, x, y, s, xlim, sets, place=None, at=(.98, .03, 'bottom'), bars=True):
     """One scatter of x (bars: range of w-hat over folds) against y (bars: its 95% interval) for the identifiable
     models, the others open at the right edge, a dashed least-squares line (illustration; the test is Spearman) and
     the statistics row s at `at`. place: label offsets per model (default offset for the others); None leaves the
-    labels and the statistics to the caller (_finish). -> the identifiable models."""
+    labels and the statistics to the caller (_finish). bars=False: the points only (the main-text Figure 3; the test
+    uses the points only). -> the identifiable models."""
     k, u = t[t.identifiable.astype(bool)], t[~t.identifiable.astype(bool)]
     for _, r in k.iterrows():
-        ax.errorbar(r[x], r[y], xerr=[[r.w_hat - r.w_hat_min], [r.w_hat_max - r.w_hat]],
-                    yerr=[[r[y] - r[f'{y}_lo']], [r[f'{y}_hi'] - r[y]]], fmt='o', ms=9,
-                    color=set_colour(r.modset, sets), mec='k', mew=.9, capsize=2, elinewidth=1, zorder=3)
+        if bars:
+            ax.errorbar(r[x], r[y], xerr=[[r.w_hat - r.w_hat_min], [r.w_hat_max - r.w_hat]],
+                        yerr=[[r[y] - r[f'{y}_lo']], [r[f'{y}_hi'] - r[y]]], fmt='o', ms=9,
+                        color=set_colour(r.modset, sets), mec='k', mew=.9, capsize=2, elinewidth=1, zorder=3)
+        else:
+            ax.plot(r[x], r[y], 'o', ms=9, color=set_colour(r.modset, sets), mec='k', mew=.9, zorder=3)
         if place is not None:
             dx, dy, ha = place.get(r.model, (6, 5, 'left'))
             ax.annotate(r.label, (r[x], r[y]), xytext=(dx, dy), textcoords='offset points', fontsize=7, ha=ha)
@@ -347,11 +340,20 @@ def _finish(panels, x):
         place_labels(ax, k[x].to_numpy(), k[y].to_numpy(), k.label)
 
 
-def _xlim(t, x) -> tuple:
+def _xlim(t, x, bars: bool = True) -> tuple:
     k = t[t.identifiable.astype(bool)]
-    lo = (k[x] - (k.w_hat - k.w_hat_min)).min() - .04
-    hi = (k[x] + (k.w_hat_max - k.w_hat)).max() + .04
-    return min(-.25, lo), max(.4, hi) + .3
+    lo = (k[x] - (k.w_hat - k.w_hat_min if bars else 0)).min() - .04
+    hi = (k[x] + (k.w_hat_max - k.w_hat if bars else 0)).max() + .04
+    if (~t.identifiable.astype(bool)).any():         # room for the open circles at the right edge
+        hi += .3
+    return min(-.04, lo), max(.04, hi)
+
+
+def _ylim(t, y, ref: float, bars: bool = True) -> tuple:
+    """The panel's own range: its points (and bars), and the reference line `ref`."""
+    lo, hi = (t[f'{y}_lo'].min(), t[f'{y}_hi'].max()) if bars else (t[y].min(), t[y].max())
+    pad = .05 * (hi - lo)
+    return min(lo, ref) - pad, max(hi, ref) + pad
 
 
 def _names(t) -> tuple:
@@ -372,15 +374,16 @@ def _groups(t) -> tuple:
             ('agree', 'both point the same way (control)'))
 
 
-def _caption(t, clf: str, extra: str = '') -> str:
+def _caption(t, clf: str, extra: str = '', bars: bool = True) -> str:
     k = t[t.identifiable.astype(bool)]
     stays = ' and '.join(f'{int(g.n_all.iloc[0]):,} {set_label(ms)}' for ms, g in t.groupby('modset', sort=False))
     probe = ("the model's own yes / no log-odds" if t.state.iloc[0] == 'output'
              else f"{clf.lower()} on the model's {t.readout.iloc[0]}")
     return (f'Tier {t.level_id.iloc[0]} cohort (MIMIC-IV cardiac ICU stays), 1-year mortality; {stays} stays. Probe: '
-            f'{probe}, {int(t.n_folds.iloc[0])}-fold cross-validation. x: from training folds only (bars: range over '
-            f'folds). y: held-out fold (bars: 95% bootstrap). {extra}ρ: Spearman, {len(k)} models. Open circle: not '
-            'identifiable.')
+            f'{probe}, {int(t.n_folds.iloc[0])}-fold cross-validation. x: from training folds only'
+            + (' (bars: range over folds). y: held-out fold (bars: 95% bootstrap). ' if bars else
+               '. y: held-out fold. ρ uses these points; intervals in the supplementary version. ')
+            + f'{extra}ρ: Spearman, {len(k)} models. Open circle: not identifiable.')
 
 
 def _legend(fig, sets):
@@ -389,37 +392,36 @@ def _legend(fig, sets):
     fig.legend(handles=hs, loc='upper center', ncol=len(hs), frameon=False, fontsize=10)
 
 
-def chart(t: pd.DataFrame, st: pd.DataFrame, baseline: str = 'balanced', clf: str = LR):
-    """Figure 3 for one baseline: x = the excess weight from training folds (bars: range over folds), y = the model's
-    held-out AUROC in patients whose first modality is misleading, whose second is, and whose calls agree
-    (bars: 95% bootstrap); a dashed least-squares line (illustration; the test is Spearman). Models whose weight is not
-    identifiable are drawn open at the right edge."""
+def chart(t: pd.DataFrame, st: pd.DataFrame, baseline: str = 'balanced', clf: str = LR, bars: bool = False):
+    """Figure 3 for one baseline: x = the excess weight from training folds, y = the model's held-out AUROC in patients
+    whose first modality is misleading, whose second is, and whose calls agree; a dashed least-squares line
+    (illustration; the test is Spearman). Models whose weight is not identifiable are drawn open at the right edge.
+    bars=False (main text): the points only; bars=True (supplement): x bars = range over folds, y bars = 95%
+    bootstrap."""
     sets = list(dict.fromkeys(t.modset))
-    x, xlim, groups = f'excess_{baseline}', _xlim(t, f'excess_{baseline}'), _groups(t)
-    ylo = min(t[f'auroc_{g}_lo'].min() for g, _ in groups) - .02
-    yhi = max(t[f'auroc_{g}_hi'].max() for g, _ in groups) + .02
-    fig, axes = plt.subplots(1, 3, figsize=(17, 5.6), sharey=True)
+    x, xlim, groups = f'excess_{baseline}', _xlim(t, f'excess_{baseline}', bars), _groups(t)
+    fig, axes = plt.subplots(1, 3, figsize=(17, 5.6))
+    panels = []
     for j, (g, sub) in enumerate(groups):
         ax, y = axes[j], f'auroc_{g}'
         s = st[(st.baseline == baseline) & (st.y == y)].iloc[0]
-        _panel(ax, t, x, y, s, xlim, sets, {m: v for (gg, m), v in LABEL_AT.items() if gg == g},
-               STATS_AT.get(g, (.98, .03, 'bottom')))
+        panels.append((ax, _panel(ax, t, x, y, s, xlim, sets, place=None, bars=bars), y, s))
         ax.axhline(.5, color='#bbbbbb', lw=.8, ls=':')
-        ax.set_ylim(ylo, yhi)
+        ax.set_ylim(*_ylim(t, y, .5, bars))            # each panel on its own scale
         ax.set_xlabel(_xlabel(t, baseline), fontsize=8.5)
         ax.set_ylabel(f'AUROC on unseen patients where\n{sub}', fontsize=8.5)
-        ax.yaxis.set_tick_params(labelleft=True)
         style(ax, 'abc'[j], fontweight='bold', fontsize=11)
     _legend(fig, sets)
-    fig.text(.01, .004, _caption(t, clf), fontsize=7.5, color='grey', wrap=True)
+    fig.text(.01, .004, _caption(t, clf, bars=bars), fontsize=7.5, color='grey', wrap=True)
     fig.tight_layout(rect=(0, .06, 1, .94), w_pad=2)
+    _finish(panels, x)
     return fig
 
 
 def chart_selection(t: pd.DataFrame, st: pd.DataFrame, baseline: str = 'balanced', clf: str = LR):
-    """Figure S4 for one baseline, the checks of Figure 3 without its selection on the outcome: a-c, the model's
-    held-out AUROC minus that of its own late fusion in each patient group (0 = the model does as well as its late
-    fusion there); d, the first modality's regression share on all held-out patients with their real inputs."""
+    """Figure S4 for one baseline. a-c: the early - late fusion gap (model AUROC minus its own late fusion's) in each
+    patient group; the outcome selection affects both and cancels. d: the note weight without swaps, on all held-out
+    patients."""
     sets = list(dict.fromkeys(t.modset))
     x, xlim, groups = f'excess_{baseline}', _xlim(t, f'excess_{baseline}'), _groups(t)
     n, signals = _names(t)
@@ -436,23 +438,31 @@ def chart_selection(t: pd.DataFrame, st: pd.DataFrame, baseline: str = 'balanced
         ax.axhline(0, color='#bbbbbb', lw=.8, ls=':')
         ax.set_ylim(ylo, yhi)
         ax.set_xlabel(_xlabel(t, baseline), fontsize=8.5)
-        ax.set_ylabel(f'AUROC minus {late}, unseen patients\nwhere {sub}', fontsize=8.5)
+        ax.set_ylabel(f'early − late fusion gap (AUROC)\nwhere {sub}', fontsize=8.5)
         style(ax, 'abc'[j], fontweight='bold', fontsize=11)
     ax, y = axes[3], 'first_share_real'
     panels.append((ax, _panel(ax, t, x, y, row(y), xlim, sets, place=None), y, row(y)))
     ax.axhline(.5, color='#bbbbbb', lw=.8, ls=':')
     ax.set_xlabel(_xlabel(t, baseline), fontsize=8.5)
-    ax.set_ylabel(f'{n} share of the model on all unseen patients,\nreal inputs (0.5 = equal-weight late fusion)',
-                  fontsize=8.5)
+    ax.set_ylabel(f'{n} weight without swaps, all unseen patients\n(0.5 = equal weights)', fontsize=8.5)
     style(ax, 'd', fontweight='bold', fontsize=11)
     _legend(fig, sets)
-    fig.text(.01, .004, _caption(t, clf, f'a-c: AUROC minus {late} on the same patients (bars: paired 95% bootstrap). '
-                                         f'd: {n} share = b_{n} / (b_{n} + b_{signals}) of a least-squares fit of the '
+    fig.text(.01, .004, _caption(t, clf, f'a-c: model AUROC minus that of {late}, same patients (bars: paired 95% '
+                                         f'bootstrap). d: b_{n} / (b_{n} + b_{signals}), a least-squares fit of the '
                                          f'model\'s log-odds on its {n}-only and {signals}-only log-odds. '),
              fontsize=7.5, color='grey', wrap=True)
     fig.tight_layout(rect=(0, .07, 1, .94), w_pad=2)
     _finish(panels, x)
     return fig
+
+
+def figures(t: pd.DataFrame, st: pd.DataFrame, clf: str = LR):
+    """(figure, file name) for Figure 3 (points only), its supplementary version with intervals (*_bars) and Figure
+    S4; also used to draw them again from a saved audit.csv and audit_stats.csv."""
+    for b, name in (('balanced', 'fig3a_balanced'), ('weighted', 'fig3b_weighted')):
+        yield chart(t, st, b, clf, bars=False), name
+        yield chart(t, st, b, clf, bars=True), f'{name}_bars'
+    yield chart_selection(t, st, 'balanced', clf), 'figS4_selection'
 
 
 def report(cfg, modsets: Iterable[str], out: str, state: str, compute: bool = True, models=None, n_boot: int = 1000,
@@ -485,9 +495,7 @@ def report(cfg, modsets: Iterable[str], out: str, state: str, compute: bool = Tr
     for d, name in ((t, 'audit'), (pf, 'audit_folds'), (cv, 'audit_curves'), (st, 'audit_stats')):
         fsio.write_csv(d, f'{out}/{name}.csv')
     clf = probe_clf(cfg, state)
-    for draw, b, name in ((chart, 'balanced', 'fig3a_balanced'), (chart, 'weighted', 'fig3b_weighted'),
-                          (chart_selection, 'balanced', 'figS4_selection')):
-        fig = draw(t, st, b, clf)
+    for fig, name in figures(t, st, clf):
         print('saved', fsio.savefig(fig, f'{out}/{name}.png', dpi=160))
         plt.close(fig)
     print(f'\nexcess weight (training folds) vs held-out AUROC, Spearman over {int(st.n.iloc[0])} models:')
