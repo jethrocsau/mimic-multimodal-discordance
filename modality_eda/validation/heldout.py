@@ -15,7 +15,7 @@ The first four use only the held-out patients of one vote group (the other model
 signal-only calls); the last three use every held-out patient.
 
     python modality_eda/validation/heldout.py --cohort v2 [--state answer|prompt|output] [--out DIR]
-    -> heldout.csv, heldout_models.csv, heldout.png (summary), heldout_vote_vs_all.png (vote subset vs all patients)
+    -> heldout.csv, heldout_models.csv, heldout.png (summary), heldout_all_patients.png (all held-out patients, no vote)
 """
 import argparse
 
@@ -71,28 +71,25 @@ def chart(a: pd.DataFrame):
     return fig
 
 
-def chart_vote_vs_all(a: pd.DataFrame):
-    """Columns: the vote subset where the note misleads (left) and all held-out patients (right); rows: the model's
-    AUROC and its early - late fusion gap. Shows that the vote isolates the patients where the bias does harm."""
-    fig, ax = plt.subplots(2, 2, figsize=(10, 7.9))
+def chart_all_patients(a: pd.DataFrame):
+    """Every held-out patient, no vote and no selection on the outcome: a, the note weight without swaps (the measure
+    on new patients); b, the model's AUROC; c, its early - late fusion gap. The harm tests on the vote subset are in
+    Figure 3 and Figure S4."""
+    fig, ax = plt.subplots(1, 3, figsize=(13, 4.4))
     xl = 'note bias $\\Delta w_{1/2} = \\hat w - 1/2$ (training folds)'
-    gap = 'AUROC: model − its late fusion'
-    scatter(ax[0, 0], a, 'excess_balanced', 'auroc_misleading', 'a  VOTE SUBSET, note misleads: model AUROC', xl,
-            'model AUROC', ref=.5)
-    scatter(ax[0, 1], a, 'excess_balanced', 'auroc_all', 'b  ALL held-out patients (no vote): model AUROC', xl,
-            'model AUROC', ref=.5)
-    scatter(ax[1, 0], a, 'excess_balanced', 'gap_balanced_misleading',
-            'c  VOTE SUBSET, note misleads: early − late fusion gap', xl, gap, ref=0)
-    scatter(ax[1, 1], a, 'excess_balanced', 'gap_balanced_all',
-            'd  ALL held-out patients (no vote): early − late gap',
-            xl, gap, ref=0)
-    ax[0, 0].legend(fontsize=6.5)
-    pct = f'{100 * (a.n_misleading / a.n_all).min():.0f}–{100 * (a.n_misleading / a.n_all).max():.0f}%'
-    fig.text(.01, .005, f'Vote subset: held-out patients whose consensus note call is wrong, signal call right ({pct} '
-             'of the held-out patients, by model). All: every held-out patient of the outer folds, pooled. Gap: model\n'
-             'AUROC minus that of its own balanced late fusion on the same patients (< 0: the early fusion is worse).',
+    scatter(ax[0], a, 'w_hat', 'first_share_real', 'a  Note weight without swaps',
+            'effective note weight $\\hat w$, from swaps (training folds)', 'note weight, no swaps (held-out)',
+            identity=True)
+    scatter(ax[1], a, 'excess_balanced', 'auroc_all', 'b  Model AUROC', xl, 'model AUROC', ref=.5)
+    scatter(ax[2], a, 'excess_balanced', 'gap_balanced_all', 'c  Early − late fusion gap', xl,
+            'AUROC: model − its late fusion', ref=0)
+    ax[0].legend(fontsize=6.5, loc='lower right')
+    fig.suptitle('All held-out patients (no vote, no selection on the outcome)', fontsize=9, x=.01, ha='left')
+    fig.text(.01, .005, 'Every held-out patient of the outer folds, pooled, with the real inputs. Gap: model AUROC '
+             'minus '
+             'that of its own balanced late fusion on the same patients (< 0: the early fusion is worse).',
              fontsize=6.5, color='grey')
-    fig.tight_layout(rect=(0, .04, 1, 1))
+    fig.tight_layout(rect=(0, .04, 1, .97))
     return fig
 
 
@@ -111,7 +108,7 @@ def main():
     fsio.write_csv(t.round(4), f'{out}/heldout.csv')
     fsio.write_csv(audit[COLUMNS].round(4), f'{out}/heldout_models.csv')
     print('saved', fsio.savefig(chart(audit), f'{out}/heldout.png', dpi=200))
-    print('saved', fsio.savefig(chart_vote_vs_all(audit), f'{out}/heldout_vote_vs_all.png', dpi=200))
+    print('saved', fsio.savefig(chart_all_patients(audit), f'{out}/heldout_all_patients.png', dpi=200))
     pd.set_option('display.width', 200)
     print(t.round(3).to_string(index=False))
 
