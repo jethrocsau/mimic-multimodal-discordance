@@ -3,18 +3,19 @@ only, predict how it does on unseen patients whose real inputs conflict? For a t
 and second (common.pair: the note first when the set has one), each outer fold refits every probe inside the other
 folds (nested cross-fitting). On those training folds the late fusions w * first-only + (1 - w) * second-only trace a
 DS curve under a swap of the first modality; the curves and the model's DS are averaged over folds and read as the
-model's weight w-hat (common.read_w), and its excess over 0.5 (balanced) or over the stacked late fusion's weight on
-the same curve (weighted). A weight is read only when the curve's DS at w = 0, 0.5 and 1 rises in every fold. The
-held-out fold is split, using first-only and second-only calls from the set's other models, into patients whose first
-modality is misleading, whose second is, or whose calls agree (a negative control), and the model's held-out AUROC in
-each is compared with the excess weight by Spearman correlation, overall, within each set, with each model left out
-and per fold. Two checks without the groups' selection on the outcome (Figure S4): the model's AUROC minus that of its
-own late fusion in each group, and the first modality's share of a least-squares fit of the model's held-out
-log-odds on its first-only and second-only log-odds over all held-out patients with their real inputs.
+model's effective weight w-hat (common.read_w), and its multimodal bias (the paper's term) Δw = w-hat - w_ref against
+0.5 (balanced reference) or the stacked late fusion's weight on the same curve (MLE reference; columns excess_*). A
+weight is read only when the curve's DS at w = 0, 0.5 and 1 rises in every fold. The held-out fold is split, using
+first-only and second-only calls from the set's other models, into patients whose first modality is misleading, whose
+second is, or whose calls agree (a negative control), and the model's held-out AUROC in each is compared with the
+bias by Spearman correlation, overall, within each set, with each model left out and per fold. Two checks without
+the groups' selection on the outcome (Figure S4): the model's AUROC minus that of its own late fusion in each group,
+and the first modality's share of a least-squares fit of the model's held-out log-odds on its first-only and
+second-only log-odds over all held-out patients with their real inputs.
 
     nested(cfg, zoo, model, modset, state, stays)   the nested scores (cached in <zoo>/audit_cache/...)
     evaluate(cfg, modset, state)                    per model and fold: weights, curves and held-out AUROCs
-    stats(t, pf)                                    Spearman correlations of each excess with each held-out measure
+    stats(t, pf)                                    Spearman correlations of each bias with each held-out measure
     chart(t, st, baseline, bars)                    Figure 3: one panel per patient group (bars: supplement)
     figures(t, st, clf)                             Figure 3, its version with intervals, Figure S4
     chart_selection(t, st, baseline)                Figure S4: early minus late fusion per group; the real-input share
@@ -34,9 +35,9 @@ from sklearn.metrics import roc_auc_score, roc_curve
 
 from .. import fsio
 from . import discordance as DC
-from .common import (LR, STATES, Saved, clf_of, auroc_ci, boot_index, ds, fusion_curve, identifiable, label, mod_name,
-                     models as set_models, paired_ci, pair, place_labels, free_corner, read_w, regression_share,
-                     set_colour, set_label, stacked, style, tier_folds, w_grid)
+from .common import (LR, REF_FUSION, REF_NAME, STATES, Saved, bias_label, clf_of, auroc_ci, boot_index, ds,
+                     fusion_curve, identifiable, label, mod_name, models as set_models, paired_ci, pair, place_labels,
+                     free_corner, read_w, regression_share, set_colour, set_label, stacked, style, tier_folds, w_grid)
 from .probe import default_classifiers
 
 UNIMODAL = ['note', 'signal', 'note_donor']      # cache columns: first-only, second-only, the donor's first-only
@@ -257,14 +258,14 @@ def _spear(x, y) -> tuple:
 
 
 def held_out(baseline: str) -> list:
-    """The held-out measures each excess weight is correlated with: the AUROC in each patient group (Figure 3), the
+    """The held-out measures each bias Δw is correlated with: the AUROC in each patient group (Figure 3), the
     model's AUROC minus its late fusion's in each group and the real-input share (Figure S4)."""
     return ([f'auroc_{g}' for g in GROUPS[1:]] + [f'gap_{baseline}_{g}' for g in GROUPS[1:]]
             + ['first_share_real'])
 
 
 def stats(t: pd.DataFrame, pf: pd.DataFrame) -> pd.DataFrame:
-    """Spearman correlation of each excess weight with each held-out measure, over the identifiable models: overall,
+    """Spearman correlation of each bias Δw with each held-out measure, over the identifiable models: overall,
     within each set, with each model left out (range), and per fold (mean, and how many folds share its sign; for
     the group AUROCs, which are also computed per fold)."""
     k = t[t.identifiable.astype(bool)].reset_index(drop=True)
@@ -362,9 +363,7 @@ def _names(t) -> tuple:
 
 def _xlabel(t, baseline: str) -> str:
     n = _names(t)[0]
-    return {'balanced': f'excess {n} weight, ŵ − 0.5, from training folds\n(0 = an equal-weight late fusion)',
-            'weighted': f'excess {n} weight, ŵ − weighted baseline, from training folds\n(0 = the stacked late fusion)'
-            }[baseline]
+    return f'{bias_label(n, baseline)}, from training folds\n({REF_NAME[baseline]}; 0 = {REF_FUSION[baseline]})'
 
 
 def _groups(t) -> tuple:
@@ -393,7 +392,7 @@ def _legend(fig, sets):
 
 
 def chart(t: pd.DataFrame, st: pd.DataFrame, baseline: str = 'balanced', clf: str = LR, bars: bool = False):
-    """Figure 3 for one baseline: x = the excess weight from training folds, y = the model's held-out AUROC in patients
+    """Figure 3 for one baseline: x = the bias Δw from training folds, y = the model's held-out AUROC in patients
     whose first modality is misleading, whose second is, and whose calls agree; a dashed least-squares line
     (illustration; the test is Spearman). Models whose weight is not identifiable are drawn open at the right edge.
     bars=False (main text): the points only; bars=True (supplement): x bars = range over folds, y bars = 95%
@@ -425,7 +424,7 @@ def chart_selection(t: pd.DataFrame, st: pd.DataFrame, baseline: str = 'balanced
     sets = list(dict.fromkeys(t.modset))
     x, xlim, groups = f'excess_{baseline}', _xlim(t, f'excess_{baseline}'), _groups(t)
     n, signals = _names(t)
-    late = 'its equal-weight late fusion' if baseline == 'balanced' else 'its stacked late fusion'
+    late = 'its balanced late fusion' if baseline == 'balanced' else 'its MLE (stacked) late fusion'
     ys = [f'gap_{baseline}_{g}' for g, _ in groups]
     ylo = min(t[f'{y}_lo'].min() for y in ys) - .01
     yhi = max(t[f'{y}_hi'].max() for y in ys) + .01
@@ -498,7 +497,8 @@ def report(cfg, modsets: Iterable[str], out: str, state: str, compute: bool = Tr
     for fig, name in figures(t, st, clf):
         print('saved', fsio.savefig(fig, f'{out}/{name}.png', dpi=160))
         plt.close(fig)
-    print(f'\nexcess weight (training folds) vs held-out AUROC, Spearman over {int(st.n.iloc[0])} models:')
+    print(f'\nbias Δw from training folds (balanced = Δw_1/2, weighted = Δw_MLE) vs held-out AUROC, Spearman over '
+          f'{int(st.n.iloc[0])} models:')
     print(st[['baseline', 'y', 'rho', 'p', 'rho_loo_min', 'rho_loo_max', 'rho_fold_mean', 'folds_same_sign']]
           .round(3).to_string(index=False))
     return t

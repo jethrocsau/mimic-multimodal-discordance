@@ -36,8 +36,8 @@ def agreement(pw: pd.DataFrame, bins: pd.DataFrame) -> tuple:
 def chart(t: pd.DataFrame, bins: pd.DataFrame):
     """a: s_pair against w-hat; b: the model's mean shift in each bin of the note-only shift."""
     fig, ax = plt.subplots(1, 2, figsize=(9, 3.8))
-    scatter(ax[0], t, 'w_hat', 's_pair', 'a  Two estimators of the note weight', 'note weight $\\hat w$ (AUROC curve)',
-            'pair-level note weight $s_{pair}$', identity=True)
+    scatter(ax[0], t, 'w_hat', 's_pair', 'a  Two estimators of the note weight',
+            'effective note weight $\\hat w$ (DS curve)', 'pair-level note share $s_{\\mathrm{pair}}$', identity=True)
     ax[0].legend(loc='lower right', fontsize=6.5)
     sets = list(dict.fromkeys(t.modset))
     for _, r in t.iterrows():                               # one line per model, coloured by set
