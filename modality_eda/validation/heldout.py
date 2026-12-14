@@ -41,19 +41,26 @@ def tests(a: pd.DataFrame) -> pd.DataFrame:
 
 
 def chart(a: pd.DataFrame):
-    fig, ax = plt.subplots(2, 2, figsize=(9, 7.4))
+    """a-c: only the held-out patients of one vote group (a subset); d: every held-out patient."""
+    fig, ax = plt.subplots(2, 2, figsize=(9, 7.9))
     xl = 'note bias $\\Delta w_{1/2} = \\hat w - 1/2$ (training folds)'
-    scatter(ax[0, 0], a, 'excess_balanced', 'auroc_misleading', 'a  Model AUROC, note misleads', xl, 'model AUROC',
-            ref=.5)
-    scatter(ax[0, 1], a, 'excess_balanced', 'gap_balanced_misleading', 'b  Early − late fusion gap, note misleads', xl,
-            'AUROC: model − its late fusion', ref=0)
-    scatter(ax[1, 0], a, 'excess_balanced', 'auroc_agree', 'c  Model AUROC, calls agree (control)', xl, 'model AUROC',
-            ref=.5)
-    scatter(ax[1, 1], a, 'w_hat', 'first_share_real', 'd  Note weight without swaps, all patients',
+    scatter(ax[0, 0], a, 'excess_balanced', 'auroc_misleading', 'a  VOTE SUBSET, note misleads: model AUROC', xl,
+            'model AUROC', ref=.5)
+    scatter(ax[0, 1], a, 'excess_balanced', 'gap_balanced_misleading',
+            'b  VOTE SUBSET, note misleads: early − late fusion gap', xl, 'AUROC: model − its late fusion', ref=0)
+    scatter(ax[1, 0], a, 'excess_balanced', 'auroc_agree', 'c  VOTE SUBSET, calls agree (control): model AUROC', xl,
+            'model AUROC', ref=.5)
+    scatter(ax[1, 1], a, 'w_hat', 'first_share_real', 'd  ALL held-out patients (no vote): note weight without swaps',
             'effective note weight $\\hat w$, from swaps (training folds)', 'note weight, no swaps (held-out)',
             identity=True)
     ax[0, 0].legend(fontsize=6.5)
-    fig.tight_layout()
+    pct = lambda c: f'{100 * (a[c] / a.n_all).min():.0f}–{100 * (a[c] / a.n_all).max():.0f}%'
+    fig.text(.01, .005, 'a–c use only the held-out patients of one vote group (the other models\' consensus note-only '
+             'and signal-only calls): note misleads = note call wrong and signal call right\n'
+             f'({pct("n_misleading")} of the held-out patients, by model); calls agree = both calls the same '
+             f'({pct("n_agree")}). d uses every held-out patient with the real inputs, without a vote.',
+             fontsize=6.5, color='grey')
+    fig.tight_layout(rect=(0, .04, 1, 1))
     return fig
 
 
