@@ -552,6 +552,17 @@ class OpenTSLMSPGemmaRightPad(OpenTSLMSPGemma):
 
 
 @register
+class OpenTSLMSPGemma270mRightPad(OpenTSLMSPGemmaRightPad):
+    """opentslm-sp-gemma-rpad on OpenTSLM's Gemma-3-270M ECG checkpoint (right padding). The "-pt-" repo holds the same
+    model_checkpoint.pt as the newer repo without "-pt-"; the name matches the Gemma-3-1B checkpoints."""
+    name = 'opentslm-sp-gemma270m-rpad'
+    hf_id = 'OpenTSLM/gemma-3-270m-pt-ecg-sp'
+    base_llm = 'google/gemma-3-270m'
+    meta = dict(fusion='prefix (soft prompt)', domain='time series', params='270M', mimic_exposure='none',
+                base='gemma-3-270m')
+
+
+@register
 class OpenTSLMSP3B(OpenTSLMSP):
     """The same SP pipeline on OpenTSLM's Llama-3.2-3B ECG checkpoint (base meta-llama/Llama-3.2-3B: accept its
     terms on Hugging Face first): with opentslm-sp, the 1B -> 3B scale step of one recipe. No legacy run: the ECG
@@ -665,6 +676,16 @@ class OpenTSLMFlamingoGemma(OpenTSLMFlamingo):
     base_llm = 'google/gemma-3-1b-pt'
     meta = dict(fusion='gated cross-attention (Flamingo)', domain='time series', params='1B', mimic_exposure='none',
                 base='gemma-3-1b-pt')
+
+
+@register
+class OpenTSLMFlamingoGemma270m(OpenTSLMFlamingoGemma):
+    """OpenTSLM-Flamingo on the Gemma-3-270M ECG checkpoint. One record per forward, so no padding question."""
+    name = 'opentslm-flamingo-gemma270m'
+    hf_id = 'OpenTSLM/gemma-3-270m-pt-ecg-flamingo'
+    base_llm = 'google/gemma-3-270m'
+    meta = dict(fusion='gated cross-attention (Flamingo)', domain='time series', params='270M',
+                mimic_exposure='none', base='gemma-3-270m')
 
 
 @register

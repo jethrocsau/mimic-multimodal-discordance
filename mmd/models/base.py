@@ -35,14 +35,18 @@ COMMON = ('yes_probability', 'prompt_last_state', 'prompt_mean_state', 'signal_m
 REGISTRY: Dict[str, type] = {}
 MODULES = {'llava-med': 'llava_med', 'gemma3-4b': 'gemma', 'qwen2.5-vl-7b': 'qwen_vl', 'qwen3-vl-8b': 'qwen_vl',
            'opentslm-sp': 'opentslm', 'opentslm-sp-gemma': 'opentslm', 'opentslm-sp-gemma-rpad': 'opentslm',
+           'opentslm-sp-gemma270m-rpad': 'opentslm',
            'opentslm-sp-3b': 'opentslm',
            'opentslm-flamingo': 'opentslm', 'opentslm-flamingo-gemma': 'opentslm',
+           'opentslm-flamingo-gemma270m': 'opentslm',
            'opentslm-flamingo-3b': 'opentslm',
            'chatts-8b': 'chatts',
            'llama3.1-8b-tsfeat': 'ts_text', 'qwen3-8b-tsfeat': 'ts_text',
            'llama3.2-vision-11b': 'llama_vision',
            'internvl3-8b': 'internvl',
            'huatuogpt-vision-7b': 'huatuo_vision',
+           'bimedix2-4b': 'bimedix2', 'med-flamingo': 'med_flamingo',
+           'opentslm-sp-lfm3': 'lfm3_ecg',
            'llama3.1-8b': 'text_llm'}   # model name -> module under mmd.models
 
 
