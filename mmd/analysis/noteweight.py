@@ -126,8 +126,8 @@ def _curve_panel(ax, r, ws, d, ymax):
 
 
 def _footnote(t: pd.DataFrame) -> str:
-    level, n = t.level_id.iloc[0], mod_name(t.first.iloc[0])
-    second = ' / '.join(dict.fromkeys(mod_name(m) for m in t.second))
+    level, n = t.level_id.iloc[0], mod_name(t['first'].iloc[0])
+    second = ' / '.join(dict.fromkeys(mod_name(m) for m in t['second']))
     return (f'{level}, full sample (cross-fitted). DS (discordance sensitivity): the share of AUROC above chance lost '
             f'when each patient\'s {n} is replaced by that of a patient with the opposite outcome. Curve: the DS of the '
             f'late fusions w * {n}-only + (1 - w) * {second}-only of the model\'s own probes. ŵ: where the model\'s DS '
@@ -156,15 +156,15 @@ def chart_curves(t: pd.DataFrame, curves: pd.DataFrame):
             _curve_panel(ax, r, cv.w.to_numpy(), cv.ds.to_numpy(), ymax)
             ax.set_ylim(0, ymax)
             ax.set_xlim(0, 1)
-            ax.set_xticks([0, .5, 1], [f'0\n{mod_name(r.second)} only', '.5', f'1\n{mod_name(r.first)} only'],
+            ax.set_xticks([0, .5, 1], [f'0\n{mod_name(r["second"])} only', '.5', f'1\n{mod_name(r["first"])} only'],
                           fontsize=7.5)
             ax.tick_params(labelsize=7.5)
             style(ax, r.label, fontsize=9.5)
             if i == len(sets) - 1 or j >= int((t.modset == sets[-1]).sum()):
-                ax.set_xlabel(f'{mod_name(r.first)} weight of the late fusion, w', fontsize=8)
+                ax.set_xlabel(f'{mod_name(r["first"])} weight of the late fusion, w', fontsize=8)
             if j == 0:
-                ax.set_ylabel(f'{set_label(ms)}\nDS, {mod_name(r.first)} swapped', fontsize=8)
-    n = mod_name(t.first.iloc[0])
+                ax.set_ylabel(f'{set_label(ms)}\nDS, {mod_name(r["first"])} swapped', fontsize=8)
+    n = mod_name(t['first'].iloc[0])
     hs = [plt.Line2D([], [], color=CURVE, lw=2, label='DS of the late fusion'),
           plt.Line2D([], [], color=MODEL, lw=1.3, ls='--', label='DS of the model (early fusion)'),
           plt.Line2D([], [], color=MODEL, marker='o', ls='', ms=7, mec='white', label='ŵ: where the two DS are equal'),
@@ -203,9 +203,9 @@ def chart_weights(t: pd.DataFrame):
                 zorder=3)
         ax.plot(r.excess_balanced, yy, 'o', ms=9, color=c, mec='k', mew=.9, zorder=4)
     ax.set_xlim(-.4, .6)
-    n = mod_name(t.first.iloc[0])
+    n = mod_name(t['first'].iloc[0])
     ax.set_xlabel(f'{bias_label(n)} (balanced reference)', fontsize=9)
-    signals = ' / '.join(dict.fromkeys(mod_name(m) for m in t.second))
+    signals = ' / '.join(dict.fromkeys(mod_name(m) for m in t['second']))
     ax.text(.01, 1.0, f'← trusts the {signals} more', transform=ax.transAxes, fontsize=7.5, color='#6b6b6b',
             va='bottom')
     ax.text(.99, 1.0, f'trusts the {n} more →', transform=ax.transAxes, fontsize=7.5,
@@ -254,7 +254,7 @@ def chart_two_swaps(t: pd.DataFrame, curves: pd.DataFrame):
                     ax.plot([wh] * 2, [0, d], color=MODEL, lw=.9, zorder=2)
                     ax.plot(wh, d, 'o', ms=8, color=MODEL, mec=c, mew=2, zorder=5)
             if both:
-                ax.text(.5, .97, f'ŵ {mod_name(r.first)} swap {r.w_hat:.2f}   ŵ {mod_name(r.second)} swap '
+                ax.text(.5, .97, f'ŵ {mod_name(r["first"])} swap {r.w_hat:.2f}   ŵ {mod_name(r["second"])} swap '
                                  f'{r.w_hat_second_swap:.2f}', transform=ax.transAxes, ha='center', va='top',
                         fontsize=7.5, bbox=dict(fc='white', ec='none', alpha=.85))
             else:
@@ -262,13 +262,13 @@ def chart_two_swaps(t: pd.DataFrame, curves: pd.DataFrame):
                         bbox=dict(fc='white', ec='none', alpha=.9))
             ax.set_xlim(0, 1)
             ax.set_ylim(0, 2.35)
-            ax.set_xticks([0, .5, 1], [f'0\n{mod_name(r.second)} only', '.5', f'1\n{mod_name(r.first)} only'],
+            ax.set_xticks([0, .5, 1], [f'0\n{mod_name(r["second"])} only', '.5', f'1\n{mod_name(r["first"])} only'],
                           fontsize=7.5)
             ax.tick_params(labelsize=7.5)
             style(ax, r.label, fontsize=9.5)
             if j == 0:
                 ax.set_ylabel(f'{set_label(ms)}\nDS', fontsize=8.5)
-    n, second = mod_name(t.first.iloc[0]), ' / '.join(dict.fromkeys(mod_name(m) for m in t.second))
+    n, second = mod_name(t['first'].iloc[0]), ' / '.join(dict.fromkeys(mod_name(m) for m in t['second']))
     hs = [plt.Line2D([], [], color=CURVE, lw=2, label=f'late fusion, {n} swapped'),
           plt.Line2D([], [], color=CURVE, lw=1.1, ls='--', label=f'the model, {n} swapped'),
           plt.Line2D([], [], color=SECOND, lw=2, label=f'late fusion, {second} swapped'),
