@@ -461,7 +461,7 @@ def same_outcome(modsets: Optional[str] = SetsOpt, state: Optional[str] = StateO
                  boot: Optional[int] = BootOpt,
                  out: Optional[str] = typer.Option(None, help='output folder (default: results/zoo/<state>)'),
                  cohort: Optional[str] = CohortOpt):
-    """Figure S3: DS of the model and of its equal-weight late fusion when a modality is swapped in from a
+    """Figure S3: DS of the model and of its balanced late fusion when a modality is swapped in from a
     same-outcome donor (the control) and from an opposite-outcome donor, from the saved discordance scores
     -> results/zoo/<state>/same_outcome.csv, figS3_same_outcome.png."""
     from .analysis import control as CT
@@ -484,7 +484,7 @@ def audit(modsets: Optional[str] = SetsOpt, state: Optional[str] = StateOpt, lev
                                                         'analysis.n_boot_audit in mmd.toml)'),
           out: Optional[str] = typer.Option(None, help='output folder (default: results/zoo/<state>)'),
           cohort: Optional[str] = CohortOpt):
-    """Figure 3: the excess weight on the first modality from training folds only (nested, cached in
+    """Figure 3: the bias Δw towards the first modality from training folds only (nested, cached in
     results/zoo/audit_cache/...) against held-out AUROC on patients whose first / second modality is misleading or
     whose calls agree
     -> results/zoo/<state>/audit.csv, audit_folds.csv, audit_curves.csv, audit_stats.csv, fig3a_balanced.png,

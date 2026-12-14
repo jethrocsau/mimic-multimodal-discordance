@@ -3,11 +3,11 @@
 Reads audit.csv of `mmd analyze`. Each test is Spearman rho over models, with its leave-one-out range and rho within
 each modality set:
 
-    model AUROC, note misleads              x = w-hat - 0.5       expected -
-    early - late fusion gap, note misleads  x = w-hat - 0.5       expected -   (also against the stacked late fusion)
-    model AUROC, calls agree                x = w-hat - 0.5       expected 0   (control)
-    early - late fusion gap, calls agree    x = w-hat - 0.5       expected 0   (control)
-    note weight without swaps               x = w-hat             expected +   (all held-out patients, real inputs)
+    model AUROC, note misleads              x = Δw_1/2 = w-hat - 0.5   expected -
+    early - late fusion gap, note misleads  x = Δw_1/2 = w-hat - 0.5   expected -   (also against Δw_MLE)
+    model AUROC, calls agree                x = Δw_1/2 = w-hat - 0.5   expected 0   (control)
+    early - late fusion gap, calls agree    x = Δw_1/2 = w-hat - 0.5   expected 0   (control)
+    note weight without swaps               x = w-hat                 expected +   (all held-out patients, real inputs)
 
     python modality_eda/validation/heldout.py --cohort v2 [--state answer|prompt|output] [--out DIR]
     -> heldout.csv, heldout_models.csv, heldout.png
@@ -42,7 +42,7 @@ def tests(a: pd.DataFrame) -> pd.DataFrame:
 
 def chart(a: pd.DataFrame):
     fig, ax = plt.subplots(2, 2, figsize=(9, 7.4))
-    xl = 'excess note weight, $\\hat w$ − 0.5 (training folds)'
+    xl = 'note bias $\\Delta w_{1/2} = \\hat w - 1/2$ (training folds)'
     scatter(ax[0, 0], a, 'excess_balanced', 'auroc_misleading', 'a  Model AUROC, note misleads', xl, 'model AUROC',
             ref=.5)
     scatter(ax[0, 1], a, 'excess_balanced', 'gap_balanced_misleading', 'b  Early − late fusion gap, note misleads', xl,
@@ -50,7 +50,8 @@ def chart(a: pd.DataFrame):
     scatter(ax[1, 0], a, 'excess_balanced', 'auroc_agree', 'c  Model AUROC, calls agree (control)', xl, 'model AUROC',
             ref=.5)
     scatter(ax[1, 1], a, 'w_hat', 'first_share_real', 'd  Note weight without swaps, all patients',
-            'note weight $\\hat w$, from swaps (training folds)', 'note weight, no swaps (held-out)', identity=True)
+            'effective note weight $\\hat w$, from swaps (training folds)', 'note weight, no swaps (held-out)',
+            identity=True)
     ax[0, 0].legend(fontsize=6.5)
     fig.tight_layout()
     return fig

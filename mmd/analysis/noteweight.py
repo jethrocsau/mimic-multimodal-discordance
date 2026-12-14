@@ -2,16 +2,18 @@
 a two-modality set with modalities first and second (common.pair: the note first when the set has one), every weight
 w on a grid gives a late fusion w * first-only + (1 - w) * second-only with a discordance sensitivity (DS) when each
 patient's first modality is swapped for that of a patient with the opposite outcome; the model's weight w-hat is the w
-at which the late fusion's DS equals the model's. Its excess weight is w-hat - 0.5 (balanced: the equal-weight late
-fusion) or w-hat minus the weight at which the stacked late fusion meets the same curve (weighted); its excess DS is the
-model's DS minus the balanced late fusion's (the curve at 0.5) or minus the stacked late fusion's. A weight is read
+at which the late fusion's DS equals the model's (the paper's effective weight). Its multimodal bias (the paper's
+term) is Δw_1/2 = w-hat - 0.5 (balanced reference) or Δw_MLE = w-hat minus the weight at which the stacked,
+maximum-likelihood late fusion meets the same curve (MLE reference); the columns keep the names excess_balanced and
+excess_weighted. Its excess DS is the model's DS minus the balanced late fusion's (the curve at 0.5) or minus the
+stacked late fusion's. A weight is read
 only when the curve's DS at w = 0, 0.5 and 1 rises from one to the next in the full sample and in at least 97.5% of
 the bootstrap resamples. The weight read from a swap of the second modality instead is reported as a check. Reads the
 saved per-stay scores; 95% intervals by outcome-stratified stay bootstrap, resampling the curve and the model together.
 
     one, table(cfg, modset, state)   one model's row and curves; every model of a set
     chart_curves(t, curves)          Figure 2a: each model on its own late-fusion curve
-    chart_weights(t)                 Figure 2b: excess weight per model, the weighted baseline as a tick
+    chart_weights(t)                 Figure 2b: bias Δw_1/2 per model, the MLE reference as a tick
     chart_two_swaps(t, curves)       Figure S1: the curves of both swaps, each with the model's DS
     numbers(t)                       the numbers behind Figure 2b, one row per model
     report(cfg, modsets, out, state) -> note_weight.csv, note_weight_curves.csv, fig2b_table.{csv,md},
@@ -27,8 +29,8 @@ import pandas as pd
 from joblib import Parallel, delayed
 
 from .. import fsio
-from .common import (Saved, boot_index, ds, fusion_curve, identifiable, label, mod_name, models as set_models, read_w,
-                     set_colour, set_label, style, w_grid, weight_share)
+from .common import (Saved, bias_label, boot_index, ds, fusion_curve, identifiable, label, mod_name,
+                     models as set_models, read_w, set_colour, set_label, style, w_grid, weight_share)
 
 IN_ORDER = .975                      # share of bootstrap resamples whose curve must rise through w = 0, 0.5, 1
 CSV, CURVES_CSV, TABLE = 'note_weight.csv', 'note_weight_curves.csv', 'fig2b_table'
@@ -38,7 +40,7 @@ CURVE, MODEL, BAL, WTD, SECOND = '#257de0', '#f47230', '#222222', '#8a8a8a', '#2
 
 def one(cfg, model: str, modset: str, state: str, level: str, n_boot: int, ws: np.ndarray) -> tuple:
     """(row, curve rows) of one model: the full-sample curves of both swaps, w-hat with its bootstrap interval, the
-    weighted baseline's weight, the excess weights, and the check from the second modality's swap."""
+    MLE reference's weight, the biases against both references, and the check from the second modality's swap."""
     s = Saved(cfg, model, modset, state, level)
     y, a, b = s.y, s.first_only, s.second_only
     swaps = {'first': (s.first, dict(a_cf=s.donor[s.first])), 'second': (s.second, dict(b_cf=s.donor[s.second]))}
@@ -129,13 +131,14 @@ def _footnote(t: pd.DataFrame) -> str:
     return (f'{level}, full sample (cross-fitted). DS (discordance sensitivity): the share of AUROC above chance lost '
             f'when each patient\'s {n} is replaced by that of a patient with the opposite outcome. Curve: the DS of the '
             f'late fusions w * {n}-only + (1 - w) * {second}-only of the model\'s own probes. ŵ: where the model\'s DS '
-            'meets the curve. Weighted baseline: the stacked late fusion (logistic regression on the two log-odds, '
-            'cross-fitted), placed on the curve by its DS. Interval: stay bootstrap, curve and model resampled together.')
+            'meets the curve. Balanced reference: w = 1/2. MLE reference: the stacked, maximum-likelihood late fusion '
+            '(logistic regression on the two log-odds, cross-fitted), placed on the curve by its DS. '
+            'Interval: stay bootstrap, curve and model resampled together.')
 
 
 def chart_curves(t: pd.DataFrame, curves: pd.DataFrame):
     """Figure 2a: one panel per model (rows: sets), the late fusion's DS against w with the model's DS, w-hat, the
-    two baselines and the excess weight against each."""
+    two references and the bias against each."""
     sets = _sets(t)
     ncol = max(int((t.modset == ms).sum()) for ms in sets)
     fig, axes = plt.subplots(len(sets), ncol, figsize=(3.25 * ncol, 3.3 * len(sets) + .8), squeeze=False)
@@ -165,9 +168,11 @@ def chart_curves(t: pd.DataFrame, curves: pd.DataFrame):
     hs = [plt.Line2D([], [], color=CURVE, lw=2, label='DS of the late fusion'),
           plt.Line2D([], [], color=MODEL, lw=1.3, ls='--', label='DS of the model (early fusion)'),
           plt.Line2D([], [], color=MODEL, marker='o', ls='', ms=7, mec='white', label='ŵ: where the two DS are equal'),
-          plt.Line2D([], [], color=BAL, lw=1, marker='o', ms=5, label='balanced baseline (w = 0.5)'),
-          plt.Line2D([], [], color=WTD, lw=1, ls=(0, (4, 2)), marker='D', ms=4, label='weighted baseline (stacked)'),
-          plt.Line2D([], [], color='#555555', lw=1.4, marker='>', ms=5, label=f'excess {n} weight\n= ŵ − baseline')]
+          plt.Line2D([], [], color=BAL, lw=1, marker='o', ms=5, label='balanced reference (w = 1/2)'),
+          plt.Line2D([], [], color=WTD, lw=1, ls=(0, (4, 2)), marker='D', ms=4,
+                     label='MLE reference ($w_{\\mathrm{MLE}}$)'),
+          plt.Line2D([], [], color='#555555', lw=1.4, marker='>', ms=5,
+                     label=f'{n} bias $\\Delta w$\n= ŵ − reference')]
     fig.legend(handles=hs, loc='upper center', ncol=6, fontsize=8.5, frameon=False, bbox_to_anchor=(.5, .995))
     fig.text(.01, .002, _footnote(t), fontsize=7, color='grey', wrap=True)
     fig.tight_layout(rect=(0, .05, 1, .93), h_pad=1.6)
@@ -175,8 +180,8 @@ def chart_curves(t: pd.DataFrame, curves: pd.DataFrame):
 
 
 def chart_weights(t: pd.DataFrame):
-    """Figure 2b: the excess weight w-hat - 0.5 per model with its 95% interval; the weighted baseline as a grey
-    tick at its own weight - 0.5, so the weighted excess is the distance from the tick to the marker."""
+    """Figure 2b: the bias Δw_1/2 = w-hat - 0.5 per model with its 95% interval; the MLE reference as a grey tick
+    at w_MLE - 0.5, so Δw_MLE is the distance from the tick to the marker."""
     sets, rows, heads, y = _sets(t), [], [], 0
     for ms in sets:
         heads.append((ms, y))
@@ -198,11 +203,12 @@ def chart_weights(t: pd.DataFrame):
                 zorder=3)
         ax.plot(r.excess_balanced, yy, 'o', ms=9, color=c, mec='k', mew=.9, zorder=4)
     ax.set_xlim(-.4, .6)
-    ax.set_xlabel(f'excess {mod_name(t.first.iloc[0])} weight, ŵ − 0.5', fontsize=9)
+    n = mod_name(t.first.iloc[0])
+    ax.set_xlabel(f'{bias_label(n)} (balanced reference)', fontsize=9)
     signals = ' / '.join(dict.fromkeys(mod_name(m) for m in t.second))
     ax.text(.01, 1.0, f'← trusts the {signals} more', transform=ax.transAxes, fontsize=7.5, color='#6b6b6b',
             va='bottom')
-    ax.text(.99, 1.0, f'trusts the {mod_name(t.first.iloc[0])} more →', transform=ax.transAxes, fontsize=7.5,
+    ax.text(.99, 1.0, f'trusts the {n} more →', transform=ax.transAxes, fontsize=7.5,
             color='#6b6b6b', va='bottom', ha='right')
     ax.tick_params(axis='y', length=0)
     for s_ in ('top', 'right', 'left'):
@@ -214,7 +220,8 @@ def chart_weights(t: pd.DataFrame):
     ax.set_ylim(y - .3, -.7)
     hs = [plt.Line2D([], [], marker='o', ls='-', ms=8, color=set_colour(ms, sets), mec='k',
                      label=f'{set_label(ms)} (95% interval)') for ms in sets]
-    hs.append(plt.Line2D([], [], marker='|', ls='', ms=11, mew=2.2, color=WTD, label='weighted baseline (stacked)'))
+    hs.append(plt.Line2D([], [], marker='|', ls='', ms=11, mew=2.2, color=WTD,
+                         label='MLE reference, $w_{\\mathrm{MLE}} - 1/2$'))
     fig.legend(handles=hs, loc='lower center', ncol=len(hs), fontsize=8.5, frameon=False, bbox_to_anchor=(.5, .07))
     fig.text(.01, .002, _footnote(t), fontsize=7, color='grey', wrap=True)
     fig.tight_layout(rect=(0, .14, 1, 1))
@@ -278,8 +285,8 @@ def chart_two_swaps(t: pd.DataFrame, curves: pd.DataFrame):
 
 
 def numbers(t: pd.DataFrame) -> pd.DataFrame:
-    """The numbers behind Figure 2b, one formatted row per model: w-hat and both excess weights with their 95%
-    intervals, the weighted baseline's weight on the curve and the stacked fit's own first-modality share, and the
+    """The numbers behind Figure 2b, one formatted row per model: w-hat and both biases with their 95%
+    intervals, the MLE reference's weight on the curve and the stacked fit's own first-modality share, and the
     w-hat read from the second modality's swap with its difference."""
     ci = lambda r, c: '' if not r.identifiable else f'{r[c]:+.2f} [{r[c + "_lo"]:+.2f}, {r[c + "_hi"]:+.2f}]'
     out = []
@@ -287,9 +294,9 @@ def numbers(t: pd.DataFrame) -> pd.DataFrame:
         out.append({'set': set_label(r.modset), 'model': r.label,
                     'w_hat': f'{r.w_hat:.2f} [{r.w_hat_lo:.2f}, {r.w_hat_hi:.2f}]' if r.identifiable
                     else 'not identifiable',
-                    'weighted_baseline_w': f'{r.w_stack:.2f}' if r.identifiable else '',
+                    'w_MLE': f'{r.w_stack:.2f}' if r.identifiable else '',
                     'stacked_share': f'{r.stacked_share:.2f}',
-                    'excess_vs_balanced': ci(r, 'excess_balanced'), 'excess_vs_weighted': ci(r, 'excess_weighted'),
+                    'bias_dw_half': ci(r, 'excess_balanced'), 'bias_dw_MLE': ci(r, 'excess_weighted'),
                     'w_hat_second_swap': '' if np.isnan(r.w_hat_second_swap) else f'{r.w_hat_second_swap:.2f}',
                     'difference': '' if np.isnan(r.w_hat_difference) else f'{r.w_hat_difference:+.2f}'})
     return pd.DataFrame(out)

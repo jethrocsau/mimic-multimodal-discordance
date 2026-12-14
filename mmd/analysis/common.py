@@ -72,6 +72,20 @@ def mod_name(key: str) -> str:
     return NAME.get(key, key)
 
 
+REF_NAME = {'balanced': 'balanced reference', 'weighted': 'MLE reference'}
+REF_FUSION = {'balanced': 'the balanced late fusion, w = 1/2',
+              'weighted': 'the MLE (stacked) late fusion, w = $w_{\\mathrm{MLE}}$'}
+BIAS_SYMBOL = {'balanced': '$\\Delta w_{1/2} = \\hat w - 1/2$',
+               'weighted': '$\\Delta w_{\\mathrm{MLE}} = \\hat w - w_{\\mathrm{MLE}}$'}
+
+
+def bias_label(first: str, ref: str = 'balanced') -> str:
+    """The paper's name for the multimodal bias towards the first modality against one reference: 'note bias
+    Δw_1/2 = ŵ - 1/2' (balanced reference) or 'note bias Δw_MLE = ŵ - w_MLE' (MLE reference: the stacked,
+    maximum-likelihood late fusion). The data columns keep their names: excess_balanced, excess_weighted."""
+    return f'{first} bias {BIAS_SYMBOL[ref]}'
+
+
 def set_label(modset: str, cfg=None) -> str:
     """'ecg_notes' -> 'ECG + note'; a set without a default label is named from its modalities (with cfg)."""
     if modset in SET_LABEL or cfg is None:
@@ -263,7 +277,7 @@ def ds(y, ref, cf) -> float:
 
 
 def w_grid(step: float) -> np.ndarray:
-    """The late-fusion weights 0, step, ..., 1; the step must divide 0.5 (the equal-weight late fusion is on the grid)."""
+    """The late-fusion weights 0, step, ..., 1; the step must divide 0.5 (the balanced late fusion is on the grid)."""
     n = int(round(1 / step))
     if not np.isclose(n * step, 1) or n % 2:
         raise ValueError(f'w_step = {step}: use a step that divides 0.5, e.g. 0.05')
