@@ -17,8 +17,9 @@ justifies?
 | [`download/`](download/) | downloads the files on that list from PhysioNet and checks them against PhysioNet's checksums |
 | [`mmd/`](mmd/) | the experiment, as a Python package and the `mmd` command line: perturbed inputs, model runs, analysis and figures |
 | [`notebooks/`](notebooks/) | loads the result tables and draws the discordance charts |
-| [`modality_eda/`](modality_eda/) | exploratory notebooks per modality, the cohort summary, and the scripts of the synthetic checks ([`modality_eda/synthetic/`](modality_eda/synthetic/)) |
+| [`modality_eda/`](modality_eda/) | exploratory notebooks per modality and the cohort summary, plus three script folders: [`synthetic/`](modality_eda/synthetic/) (checks on simulated data), [`baselines/`](modality_eda/baselines/) (ŵ against other measures of modality reliance) and [`validation/`](modality_eda/validation/) (more tests of ŵ on the analysis outputs) |
 | `data/` | local outputs, not tracked: the synthetic checks write their simulated runs and figures to `data/synthetic/` |
+| `dev/` | local working notes, not tracked |
 
 ## How mmd works
 
@@ -68,15 +69,21 @@ the **adapter contract** (analysis never sees a model, only named arrays, so a n
 | `analysis/pairweight`, `control`, `states` | supplementary Figures S2, S3 and S5 |
 | `analysis/fusion`, `donors` | cross-model summary; donor matching |
 | `zoo`, `cli` | runs each step across every model; the `mmd` commands |
-| `config`, `fsio`, `prompts` | settings, local or `gs://` file access, the question wording |
+| `config`, `fsio`, `prompts`, `series_prompts` | settings, local or `gs://` file access, the question wording (image-text models; series models) |
 
 ### Models
 
-Image + note: LLaVA-Med, Gemma 3 4B, Qwen2.5-VL 7B, Llama 3.2 Vision 11B, Qwen3-VL 8B, InternVL3 8B.
-ECG + note: OpenTSLM (soft-prompt and Flamingo, Llama 3.2 1B / 3B and Gemma 3 1B), ChatTS-8B, and text baselines
-that read the ECG machine report (Llama 3.1 8B, Qwen3 8B). None was trained on MIMIC, as far as their papers and
-model cards report. `mmd modsets` lists which model runs which set. To add a model, write one adapter in
-`mmd/models/` (`models/gemma.py` is a complete example) and register it in `models/base.py`.
+The analysis uses 14 models, 7 per set (`analysis/common.ORDER` gives the order of the figures):
+
+| set | models |
+|---|---|
+| CXR + note | LLaVA-Med, HuatuoGPT-Vision 7B, BiMediX2 4B, Med-Flamingo 9B, Gemma 3 4B, Llama 3.2 Vision 11B, Qwen2.5-VL 7B |
+| ECG + note | ChatTS-8B; OpenTSLM Flamingo (Llama 3.2 1B, Gemma 3 1B, Gemma 3 270M); OpenTSLM soft prompt (Llama 3.2 1B, Gemma 3 270M, LFM3 1.7B) |
+
+None was trained on MIMIC, as far as their papers and model cards report. `mmd/models/` also has adapters that the
+analysis does not use (Qwen3-VL 8B, InternVL3 8B, OpenTSLM 3B, and text baselines that read the ECG machine report).
+`mmd modsets` lists which model runs which set. To add a model, write one adapter in `mmd/models/`
+(`models/gemma.py` is a complete example) and add its module to `MODULES` in `models/base.py`.
 
 ## The cohort
 
@@ -100,6 +107,22 @@ The outcome is death within one year of ICU admission. Each modality's baseline 
 - A Google Cloud project with BigQuery, a private Cloud Storage bucket and, for model runs, an L4 or A100 GPU.
 - Python 3.12 and [uv](https://docs.astral.sh/uv/); a Hugging Face token for the gated models (Gemma, Llama).
 
+### Google Cloud set-up
+
+| item | what to set up |
+|---|---|
+| tools | the [gcloud CLI](https://cloud.google.com/sdk/docs/install); Node.js with npm, for the Dataform CLI |
+| APIs | BigQuery, Cloud Storage and Compute Engine, enabled in your project |
+| BigQuery | the `phase0` dataset goes in the `US` multi-region, the region of `physionet-data` |
+| bucket | private, one region (this study: `us-central1`); `mmd.toml` `root` points to it |
+| login | `gcloud auth login` and `gcloud auth application-default login`, with the Google account linked to PhysioNet |
+| analysis VM | many CPU cores and memory, in the bucket's region (this study: `n2-highmem-32`); the nested audit reads every stored vector |
+| GPU VM | an L4 (`g2-standard-8`) or an A100, with a Deep Learning VM image (NVIDIA driver and CUDA installed); ask for GPU quota first |
+
+The account that runs `mmd` and the VMs' service accounts need read and write access to the bucket and permission
+to run BigQuery jobs in your project. Keep the Hugging Face token in Secret Manager or an environment variable, never
+in the repository.
+
 ### 1. Build the cohort
 Set `defaultProject` in `sql/phase0_dataform/workflow_settings.yaml`, then (from the `dataform` branch, which holds
 the project at the repository root):
@@ -107,7 +130,8 @@ the project at the repository root):
 npm i -g @dataform/cli && gcloud auth application-default login
 dataform init-creds && dataform run          # or stage by stage: --tags cohort, extract, stay, memo, checks
 ```
-This writes the `phase0` dataset. Failed checks go to `phase0_assertions`.
+This writes the `phase0` dataset. Failed checks go to `phase0_assertions`. The tables, tags and settings are
+described in [`sql/phase0_dataform/README.md`](sql/phase0_dataform/README.md).
 
 ### 2. Get the files
 ```bash
@@ -152,7 +176,7 @@ uv run mmd cohort build --modset ecg_notes   # recipients, folds, donors, the ma
 
 # 2. run a model (GPU; each model family has its own environment)
 export UV_PROJECT_ENVIRONMENT=.venv-hf-modern HF_TOKEN=hf_...
-uv sync --frozen --group hf-modern           # or: llava-med, opentslm
+uv sync --frozen --group hf-modern           # or: llava-med, opentslm, phi3v, med-flamingo, lfm3
 uv run --no-sync mmd perturb --model gemma3-4b --smoke 3     # check a few inputs first
 uv run --no-sync mmd perturb --model gemma3-4b               # the full run; rerun to resume
 
@@ -185,6 +209,26 @@ uv run python modality_eda/synthetic/illustrate.py                   # -> data/s
 uv run python modality_eda/synthetic/recovery.py --jobs 30 && uv run python modality_eda/synthetic/summarise.py
 ```
 Every run is seeded from its settings, so a rerun gives the same rows. Everything in `data/synthetic/` is simulated.
+
+## Baselines and validation
+
+These scripts read the outputs of `mmd analyze` (run it first) and write into the analysis folder of the state.
+Set `MMD_RESULTS_RUN` to the same name that the analysis used.
+
+| script | what it does | output |
+|---|---|---|
+| `baselines/baselines.py` | ŵ against other measures of modality reliance (swap drops, ablation drops, Shapley shares), all from the training folds: which one predicts harm on held-out patients, and which one stays unrelated to the controls (Figure S6) | `baselines/` in the audit folder |
+| `validation/heldout.py` | held-out tests of ŵ: model AUROC and the early − late fusion gap when the note misleads, two controls where the calls agree, and the note weight without swaps | `validation/heldout.*` |
+| `validation/pair_weight.py` | rank agreement of ŵ with the note weight from single swap pairs, and the dose-response | `validation/pair_weight_agreement.*` |
+| `validation/resampling.py` | intervals of ŵ and DS under a bootstrap that also resamples the swap donors | `validation/resampling*` |
+
+```bash
+export MMD_RESULTS_RUN=<name>
+uv run python modality_eda/baselines/baselines.py --cohort v2 [--state answer|prompt|output]
+uv run python modality_eda/validation/heldout.py --cohort v2 [--state ...]
+uv run python modality_eda/validation/pair_weight.py --cohort v2
+uv run python modality_eda/validation/resampling.py --cohort v2 --n-boot 1500 --jobs 8     # many cores (VM)
+```
 
 ## Data use
 
