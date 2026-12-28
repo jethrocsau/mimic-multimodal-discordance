@@ -25,12 +25,12 @@ from mmd import fsio  # noqa: E402
 
 PROBES = (('lr', 'Logistic-regression probe'), ('xgb', 'XGBoost probe'))
 XLABEL = 'note bias $\\Delta w_{1/2} = \\hat w - 1/2$ (training folds)'
-SUMMARY = [  # (row label, test name in heldout.TESTS)
-    ('The weight holds on new patients\n(note weight without swaps vs $\\hat w$)', 'note weight without swaps'),
-    ('Note misleads: model AUROC\n(primary)', 'model AUROC, note misleads'),
-    ('Note misleads: early − late gap\n(selection cancels)', 'early - late fusion gap, note misleads'),
-    ('Calls agree: model AUROC\n(control, expected 0)', 'model AUROC, calls agree'),
-    ('All patients, no vote: model AUROC\n(diluted)', 'model AUROC, all patients'),
+SUMMARY = [  # (row label, test name in heldout.TESTS), in the order of the paper's tests
+    ('Test 1: weight without swaps\n(all held-out patients)', 'note weight without swaps'),
+    ('Test 2: early − late gap\n(note misleads)', 'early - late fusion gap, note misleads'),
+    ('Test 3: held-out AUROC\n(note misleads; primary)', 'model AUROC, note misleads'),
+    ('Control: held-out AUROC\n(concordant; expected 0)', 'model AUROC, calls agree'),
+    ('All patients, no vote:\nheld-out AUROC (diluted)', 'model AUROC, all patients'),
 ]
 
 
