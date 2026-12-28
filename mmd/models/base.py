@@ -39,6 +39,8 @@ MODULES = {'llava-med': 'llava_med', 'gemma3-4b': 'gemma', 'qwen2.5-vl-7b': 'qwe
            'opentslm-sp-3b': 'opentslm',
            'opentslm-flamingo': 'opentslm', 'opentslm-flamingo-gemma': 'opentslm',
            'opentslm-flamingo-gemma270m': 'opentslm',
+           'opentslm-flamingo-xattn': 'opentslm', 'opentslm-flamingo-gemma-xattn': 'opentslm',
+           'opentslm-flamingo-gemma270m-xattn': 'opentslm',
            'opentslm-flamingo-3b': 'opentslm',
            'chatts-8b': 'chatts',
            'llama3.1-8b-tsfeat': 'ts_text', 'qwen3-8b-tsfeat': 'ts_text',

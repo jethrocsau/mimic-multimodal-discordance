@@ -588,8 +588,15 @@ class OpenTSLMFlamingo(OpenTSLMSP):
     returns text only, so forward() repeats its three steps (encode the series, generate, clear the conditioned
     layers) asking generate() for logits and hidden states. One record per forward, no mean swap. Readouts as for SP,
     plus `media_mean`: the perceiver output averaged over the record's series and latents (NaN without a series).
-    Needs open-flamingo 2.x: `uv run --no-sync mmd setup open-flamingo` after every sync of the opentslm group."""
+    Needs open-flamingo 2.x: `uv run --no-sync mmd setup open-flamingo` after every sync of the opentslm group.
+
+    Cached media: open_flamingo's Flamingo.generate() sets `lang_encoder._use_cached_vision_x` before decoding, so
+    every generated token keeps cross-attending the series; without it the generated steps, whose input holds no
+    media token, get an empty media mask and the gated cross-attention adds nothing from the second answer token on
+    (the series still reaches them through self-attention over the prompt). This class, as its stored runs ran,
+    leaves the flag off; `cached_media = True` (the -xattn variants below) sets it as Flamingo.generate() does."""
     name = 'opentslm-flamingo'
+    cached_media = False
     hf_id = 'OpenTSLM/llama-3.2-1b-ecg-flamingo'
     meta = dict(fusion='gated cross-attention (Flamingo)', domain='time series', params='1B', mimic_exposure='none',
                 base='llama-3.2-1b')
@@ -627,7 +634,7 @@ class OpenTSLMFlamingo(OpenTSLMSP):
     def describe(self):
         d = lambda ids: [self.tok.decode([i]) for i in ids]
         return dict(yes_ids=self.yes_ids, yes=d(self.yes_ids), no_ids=self.no_ids, no=d(self.no_ids), kind=self.kind,
-                    attention=self.attention)
+                    attention=self.attention, cached_media=self.cached_media)
 
     def forward_batch(self, samples) -> list:
         return [self.forward(s) for s in samples]
@@ -647,6 +654,8 @@ class OpenTSLMFlamingo(OpenTSLMSP):
         torch._dynamo.config.disable = True
         try:
             with torch.no_grad():
+                if self.cached_media:
+                    fl.lang_encoder._use_cached_vision_x = True          # as Flamingo.generate()
                 fl._encode_vision_x(vision_x=vision)
                 gen = fl.lang_encoder.generate(ids, attention_mask=att, eos_token_id=fl.eoc_token_id,
                                                max_new_tokens=self.answer_tokens, do_sample=False, num_beams=1,
@@ -654,6 +663,7 @@ class OpenTSLMFlamingo(OpenTSLMSP):
                                                output_logits=True, return_dict_in_generate=True)
         finally:
             fl.lang_encoder.clear_conditioned_layers()
+            fl.lang_encoder._use_cached_vision_x = False
             hook.remove()
             torch._dynamo.config.disable = orig
         r = readouts_from_generate(torch, gen, ids.shape[1], None, self.yes_ids, self.no_ids, self.tok,
@@ -686,6 +696,28 @@ class OpenTSLMFlamingoGemma270m(OpenTSLMFlamingoGemma):
     base_llm = 'google/gemma-3-270m'
     meta = dict(fusion='gated cross-attention (Flamingo)', domain='time series', params='270M',
                 mimic_exposure='none', base='gemma-3-270m')
+
+
+@register
+class OpenTSLMFlamingoXattn(OpenTSLMFlamingo):
+    """opentslm-flamingo with the cached media on during decoding, as Flamingo.generate() runs it: every generated
+    token cross-attends the series (class docstring). Writes to its own run folder, separate from the stored run."""
+    name = 'opentslm-flamingo-xattn'
+    cached_media = True
+
+
+@register
+class OpenTSLMFlamingoGemmaXattn(OpenTSLMFlamingoGemma):
+    """opentslm-flamingo-gemma with the cached media on during decoding (OpenTSLMFlamingoXattn)."""
+    name = 'opentslm-flamingo-gemma-xattn'
+    cached_media = True
+
+
+@register
+class OpenTSLMFlamingoGemma270mXattn(OpenTSLMFlamingoGemma270m):
+    """opentslm-flamingo-gemma270m with the cached media on during decoding (OpenTSLMFlamingoXattn)."""
+    name = 'opentslm-flamingo-gemma270m-xattn'
+    cached_media = True
 
 
 @register
