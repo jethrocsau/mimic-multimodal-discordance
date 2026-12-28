@@ -5,7 +5,7 @@ near it, and with modality a the note and modality b the signal.
 fig_synthetic_blackbox shows (a) how each modality is generated, x ~ N(mu y, 1), and (b) the recovered weight w-hat
 against the hidden weight w set in the fusion layer (mean +- SD over networks).
 fig_synthetic_curves shows, per cohort and hidden weight w, each network's late-fusion equivalence curve c(w), their
-mean, the black box's own DS and the recovered w-hat. Usage: python modality_eda/synthetic/figures.py [--out DIR],
+mean, the black box's own DS and the recovered w-hat. Usage: python modality_eda/recovery/figures.py [--out DIR],
 which reads DIR/trained_fusion_runs.csv and writes both figures as .pdf and .png to DIR (default data/synthetic).
 """
 import argparse
@@ -79,7 +79,7 @@ def recovered(ax, df):
     ax.legend(loc='upper left', handlelength=1.2, borderaxespad=.1)
 
 
-def curves(df, out):
+def curves(df, out=None):
     """fig_synthetic_curves: one panel per cohort and hidden weight w, with each network's curve c(w) (thin), their
     mean (bold), the black box's mean DS (dashed), the mean recovered w-hat placed on the mean curve (point) and the
     hidden w (dotted)."""
@@ -115,9 +115,20 @@ def curves(df, out):
          plt.Line2D([], [], color=MUTED, lw=.8, ls=':', label='hidden $w$ (set in the fusion)')]
     fig.legend(handles=h, loc='upper center', ncol=5, fontsize=6.8, bbox_to_anchor=(.5, 1.0))
     fig.tight_layout(rect=(0, 0, 1, .93), h_pad=.6, w_pad=.4)
-    for ext in ('pdf', 'png'):
-        fig.savefig(f'{out}/fig_synthetic_curves.{ext}')
-    print(f'-> {out}/fig_synthetic_curves.pdf')
+    if out:
+        for ext in ('pdf', 'png'):
+            fig.savefig(f'{out}/fig_synthetic_curves.{ext}')
+        print(f'-> {out}/fig_synthetic_curves.pdf')
+    return fig
+
+
+def blackbox(df):
+    """fig_synthetic_blackbox: (a) how each modality is generated, (b) recovered w-hat against the hidden w."""
+    fig = plt.figure(figsize=(5.6, 2.55))
+    gs = fig.add_gridspec(1, 2, left=.03, right=.985, top=.89, bottom=.17, wspace=.3, width_ratios=(1.25, 1))
+    inputs(fig, gs[0])
+    recovered(fig.add_subplot(gs[1]), df)
+    return fig
 
 
 def main():
@@ -125,10 +136,7 @@ def main():
     p.add_argument('--out', default=R.RESULTS)
     a = p.parse_args()
     df = pd.read_csv(f'{a.out}/trained_fusion_runs.csv')
-    fig = plt.figure(figsize=(5.6, 2.55))
-    gs = fig.add_gridspec(1, 2, left=.03, right=.985, top=.89, bottom=.17, wspace=.3, width_ratios=(1.25, 1))
-    inputs(fig, gs[0])
-    recovered(fig.add_subplot(gs[1]), df)
+    fig = blackbox(df)
     for ext in ('pdf', 'png'):
         fig.savefig(f'{a.out}/fig_synthetic_blackbox.{ext}')
     ok = df[df.identifiable.astype(bool) & (df['mode'] == 'attention')]

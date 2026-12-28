@@ -2,7 +2,7 @@
 functions as recovery.py: the two modalities' evidence by outcome, what the weight means in the evidence plane, the
 note swap, what the probes recover from the hidden states, and the curve that reads the weight back.
 
-    python modality_eda/synthetic/illustrate.py [--out DIR]
+    python modality_eda/recovery/illustrate.py [--out DIR]
     -> figS_synthetic_data.pdf / .png
 """
 import argparse

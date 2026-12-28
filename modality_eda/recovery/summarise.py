@@ -5,7 +5,7 @@
     departures  per setting, kind, strength and true weight: mean w-hat - w and the model's AUROC
     weak        per second-modality AUROC: the share identifiable and the coverage when identifiable
 
-    python modality_eda/synthetic/summarise.py [--out DIR]
+    python modality_eda/recovery/summarise.py [--out DIR]
     -> synthetic_summary.csv, fig_synthetic_recovery.png
 """
 import argparse
