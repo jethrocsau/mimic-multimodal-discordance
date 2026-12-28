@@ -49,6 +49,8 @@ ENCODER_READOUT = {
     'opentslm-flamingo-gemma270m': 'series media mean',
     'opentslm-sp-3b': 'ECG projector mean', 'opentslm-flamingo': 'series media mean',
     'opentslm-flamingo-gemma': 'series media mean', 'opentslm-flamingo-3b': 'series media mean',
+    'opentslm-flamingo-xattn': 'series media mean', 'opentslm-flamingo-gemma-xattn': 'series media mean',
+    'opentslm-flamingo-gemma270m-xattn': 'series media mean',
     'chatts-8b': 'ECG series encoder mean', 'gemma3-4b': 'signal projector mean',
     'llama3.2-vision-11b': 'signal projector mean', 'llava-med': 'CXR projector mean',
     'qwen2.5-vl-7b': 'signal projector mean', 'qwen3-vl-8b': 'signal projector mean',
