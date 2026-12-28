@@ -14,17 +14,20 @@ each modality set:
 The first four use only the held-out patients of one vote group (the other models' consensus note-only and
 signal-only calls); the last three use every held-out patient.
 
-    python modality_eda/validation/heldout.py --cohort v2 [--state answer|prompt|output] [--out DIR]
+    python modality_eda/prediction/heldout.py --cohort v2 [--state answer|prompt|output] [--out DIR]
     -> heldout.csv, heldout_models.csv, heldout.png (summary), heldout_all_patients.png (all held-out patients, no vote)
 """
 import argparse
+import os
+import sys
 
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from _shared import folder, rho_stats, scatter
-from mmd import fsio
-from mmd.config import load
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))  # the repository root
+from modality_eda.common import folder, rho_stats, scatter  # noqa: E402
+from mmd import fsio  # noqa: E402
+from mmd.config import load  # noqa: E402
 
 TESTS = [  # (name, x, y, expected sign)
     ('model AUROC, note misleads', 'excess_balanced', 'auroc_misleading', '-'),

@@ -10,10 +10,11 @@ Reports, per model and scheme, the AUROC, the mean swapped AUROC, the numerator 
 the denominator of the excess-DS ratio, DS(note only) - DS(equal weights), each with a 95% interval; and the
 resampling units (stays, patients, pairs, donor reuse).
 
-    python modality_eda/validation/resampling.py --cohort v2 [--state answer] [--n-boot 1500] [--jobs 8] [--out DIR]
+    python modality_eda/measure/resampling.py --cohort v2 [--state answer] [--n-boot 1500] [--jobs 8] [--out DIR]
     -> resampling.csv, resampling_units.csv, resampling.png; cache/ (one table per model)
 """
 import argparse
+import sys
 import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
@@ -22,10 +23,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from _shared import folder, label
-from mmd import fsio
-from mmd.analysis import common
-from mmd.config import load
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))  # the repository root
+from modality_eda.common import folder, label  # noqa: E402
+from mmd import fsio  # noqa: E402
+from mmd.analysis import common  # noqa: E402
+from mmd.config import load  # noqa: E402
 
 SCHEMES = (('patient', '#2E6FBA', .12), ('patient+donor', '#D9822B', -.12))
 

@@ -1,4 +1,11 @@
-"""Helpers shared by the validation modules: the results folder, rank statistics over models and the scatter plot."""
+"""Helpers shared by the EDA modules (measure/, prediction/, comparison/, report/): the results folder of a state,
+rank statistics over models and the scatter plot.
+
+A script in a purpose folder imports this module after it puts the repository root on the path:
+
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
+    from modality_eda.common import folder, rho_stats, scatter
+"""
 import os
 import sys
 
@@ -8,7 +15,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 from scipy.stats import spearmanr  # noqa: E402
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, ROOT)
 from mmd.analysis.common import label, place_labels, set_colour, set_label, style  # noqa: E402
 
 plt.rcParams.update({'font.size': 8, 'axes.spines.top': False, 'axes.spines.right': False, 'legend.frameon': False})
