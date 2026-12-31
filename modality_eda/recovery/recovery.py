@@ -26,7 +26,7 @@ Sweeps:
     weak        probe level, CXR-like, w = 0.7: the second modality weakens towards chance; how often the
                 identifiability rule gives a weight, and its coverage when it does
 
-    python modality_eda/synthetic/recovery.py [--out DIR] [--reps R] [--boot B] [--jobs N] [--only recovery,...]
+    python modality_eda/recovery/recovery.py [--out DIR] [--reps R] [--boot B] [--jobs N] [--only recovery,...]
     -> synthetic_runs.csv (one row per simulation)
 """
 import argparse
@@ -48,7 +48,7 @@ from mmd.analysis.common import boot_index, ds, fusion_curve, identifiable, read
 from mmd.analysis.discordance import probe_estimator  # noqa: E402
 
 RESULTS = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'data', 'synthetic'))
-# default output folder: <repo>/data/synthetic (simulated data only; the scripts stay in modality_eda/synthetic)
+# default output folder: <repo>/data/synthetic (simulated data only; the scripts stay in modality_eda/recovery)
 J = 5                       # donors per stay with a model pass, as in the study
 K = 5                       # folds
 D = 32                      # hidden-state width (one signal direction, the rest noise)

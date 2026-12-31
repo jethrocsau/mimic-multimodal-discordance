@@ -10,10 +10,11 @@ Reports, per model and scheme, the AUROC, the mean swapped AUROC, the numerator 
 the denominator of the excess-DS ratio, DS(note only) - DS(equal weights), each with a 95% interval; and the
 resampling units (stays, patients, pairs, donor reuse).
 
-    python modality_eda/validation/resampling.py --cohort v2 [--state answer] [--n-boot 1500] [--jobs 8] [--out DIR]
+    python modality_eda/measure/resampling.py --cohort v2 [--state answer] [--n-boot 1500] [--jobs 8] [--out DIR]
     -> resampling.csv, resampling_units.csv, resampling.png; cache/ (one table per model)
 """
 import argparse
+import sys
 import multiprocessing
 import os
 from concurrent.futures import ProcessPoolExecutor
@@ -22,10 +23,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from _shared import folder, label
-from mmd import fsio
-from mmd.analysis import common
-from mmd.config import load
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))  # the repository root
+from modality_eda.common import folder, label  # noqa: E402
+from mmd import fsio  # noqa: E402
+from mmd.analysis import common  # noqa: E402
+from mmd.config import load  # noqa: E402
 
 SCHEMES = (('patient', '#2E6FBA', .12), ('patient+donor', '#D9822B', -.12))
 
@@ -104,7 +106,8 @@ def one_model(cohort, modset, model, state, n_boot, path) -> tuple:
 
 
 def chart(t: pd.DataFrame):
-    """a: w-hat with its interval under each scheme; b: the denominator of the excess-DS ratio."""
+    """a: w-hat with its interval under each scheme; b: DS(note only) - DS(balanced late fusion), the denominator
+    of the DS ratio that places the model against the balanced reference."""
     order = list(dict.fromkeys(t.model))
     ys = np.arange(len(order))[::-1]
     fig, ax = plt.subplots(1, 2, figsize=(9, .28 * len(order) + 1.6))
@@ -117,10 +120,10 @@ def chart(t: pd.DataFrame):
         a_.set_yticks(ys, [label(m) for m in order])
     ax[0].axvline(.5, color='#bbbbbb', lw=.7, ls=':')
     ax[1].axvline(0, color='#bbbbbb', lw=.7, ls=':')
-    ax[0].set_xlabel('note weight $\\hat w$')
+    ax[0].set_xlabel('effective note weight $\\hat w$')
     ax[0].set_title('a  $\\hat w$, recipients vs recipients + donors resampled', loc='left', fontsize=7.5)
-    ax[1].set_xlabel('DS(note only) − DS(equal weights)')
-    ax[1].set_title('b  Denominator of the excess-DS ratio', loc='left', fontsize=7.5)
+    ax[1].set_xlabel('DS(note only) − DS(balanced late fusion)')
+    ax[1].set_title('b  Note-only DS above the balanced reference', loc='left', fontsize=7.5)
     ax[0].legend(fontsize=6.5, loc='upper center', bbox_to_anchor=(.5, -.12), ncol=2)
     fig.tight_layout()
     return fig

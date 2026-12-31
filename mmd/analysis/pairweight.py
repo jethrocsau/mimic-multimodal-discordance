@@ -2,7 +2,7 @@
 without a ratio of AUROC differences. For a two-modality set with modalities first and second (common.pair: the note
 first when the set has one), the change in the model's log-odds over every (stay, opposite-outcome donor) pair is
 regressed on the change in the swapped modality's own probe log-odds; the first modality's share is
-slope_first / (slope_first + slope_second), 0.5 for the equal-weight late fusion and 1 for a model that reads only the
+slope_first / (slope_first + slope_second), 0.5 for the balanced late fusion and 1 for a model that reads only the
 first modality. Pairs binned by the size of the probe change give a dose-response curve, and the shares are
 rank-correlated with Figure 2's weight w-hat (note_weight.csv in the same folder). Reads the saved per-stay scores; 95%
 intervals by outcome-stratified stay bootstrap.
@@ -105,7 +105,7 @@ def agreement(t: pd.DataFrame) -> dict:
 def chart(t: pd.DataFrame, bins: pd.DataFrame):
     """a: pair-level share against Figure 2's w-hat (bars: 95% intervals; open at the right edge: w-hat not
     identifiable); one panel per set: mean model change per decile of the first modality's own probe change, one
-    line per model, with the equal-weight late fusion (dotted, d_model = d_mod / 2)."""
+    line per model, with the balanced late fusion (dotted, d_model = d_mod / 2)."""
     sets = list(dict.fromkeys(t.modset))
     fig, axes = plt.subplots(1, 1 + len(sets), figsize=(5.6 * (1 + len(sets)), 5.2))
     ax = axes[0]
@@ -125,8 +125,8 @@ def chart(t: pd.DataFrame, bins: pd.DataFrame):
     ag = agreement(t)
     ax.text(.03, .97, f'ρ = {ag["rho"]:+.2f}  (p = {ag["p"]:.3f}, {ag["n"]} models)', transform=ax.transAxes,
             ha='left', va='top', fontsize=8.5, bbox=dict(boxstyle='round,pad=.3', fc='white', ec='#dddddd'))
-    ax.set_xlabel(f'ŵ, {first} weight of the matching late fusion (Figure 2)')
-    ax.set_ylabel(f'{first} share from swap pairs\n(0.5 = equal-weight late fusion)')
+    ax.set_xlabel(f'effective {first} weight ŵ (Figure 2)')
+    ax.set_ylabel(f'{first} share from swap pairs\n(0.5 = balanced late fusion)')
     style(ax, 'a', fontweight='bold', fontsize=11)
     for c, ms in enumerate(sets, start=1):
         ax = axes[c]
@@ -138,7 +138,7 @@ def chart(t: pd.DataFrame, bins: pd.DataFrame):
                         color=PALETTE[i % len(PALETTE)], label=label(m))
         if len(b):
             xs = np.linspace(b.d_mod.min(), b.d_mod.max(), 2)
-            ax.plot(xs, xs / 2, ls=':', color='k', lw=1.2, label='equal-weight late fusion')
+            ax.plot(xs, xs / 2, ls=':', color='k', lw=1.2, label='balanced late fusion (w = 1/2)')
         ax.axhline(0, color='#bbbbbb', lw=.8)
         ax.axvline(0, color='#bbbbbb', lw=.8)
         ax.set_xlabel(f'change in the {first}-only probe (log-odds, decile mean)')

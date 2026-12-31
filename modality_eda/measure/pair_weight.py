@@ -5,18 +5,21 @@ change on the note-only probe's change, as a share of the note and signal slopes
 the rank agreement of the two estimators over models, and whether the model's shift grows with the size of the
 swap (dose-response).
 
-    python modality_eda/validation/pair_weight.py --cohort v2 [--out DIR]
+    python modality_eda/measure/pair_weight.py --cohort v2 [--out DIR]
     -> pair_weight_agreement.csv, pair_weight_agreement.png
 """
 import argparse
+import os
+import sys
 
 import matplotlib.pyplot as plt
 import pandas as pd
 from scipy.stats import spearmanr
 
-from _shared import folder, rho_stats, scatter, set_colour, set_label
-from mmd import fsio
-from mmd.config import load
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))  # the repository root
+from modality_eda.common import folder, rho_stats, scatter, set_colour, set_label  # noqa: E402
+from mmd import fsio  # noqa: E402
+from mmd.config import load  # noqa: E402
 
 
 def agreement(pw: pd.DataFrame, bins: pd.DataFrame) -> tuple:
@@ -36,8 +39,8 @@ def agreement(pw: pd.DataFrame, bins: pd.DataFrame) -> tuple:
 def chart(t: pd.DataFrame, bins: pd.DataFrame):
     """a: s_pair against w-hat; b: the model's mean shift in each bin of the note-only shift."""
     fig, ax = plt.subplots(1, 2, figsize=(9, 3.8))
-    scatter(ax[0], t, 'w_hat', 's_pair', 'a  Two estimators of the note weight', 'note weight $\\hat w$ (AUROC curve)',
-            'pair-level note weight $s_{pair}$', identity=True)
+    scatter(ax[0], t, 'w_hat', 's_pair', 'a  Two estimators of the note weight',
+            'effective note weight $\\hat w$ (DS curve)', 'pair-level note share $s_{\\mathrm{pair}}$', identity=True)
     ax[0].legend(loc='lower right', fontsize=6.5)
     sets = list(dict.fromkeys(t.modset))
     for _, r in t.iterrows():                               # one line per model, coloured by set

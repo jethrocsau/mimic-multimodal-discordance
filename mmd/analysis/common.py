@@ -37,8 +37,12 @@ ANSWER_CLF = 'no probe (answer log-odds)'     # the clf of the answer frame (its
 def clf_of(state: str, cfg=None) -> str:
     """The classifier a state's early fusion is read with: none for 'output', else cfg.probe_clf (default LR)."""
     return ANSWER_CLF if state == 'output' else (getattr(cfg, 'probe_clf', None) or LR)
-ORDER = {'ecg_notes': ['chatts-8b', 'opentslm-flamingo', 'opentslm-flamingo-gemma', 'opentslm-flamingo-gemma270m',
-                       'opentslm-sp', 'opentslm-sp-gemma270m-rpad', 'opentslm-sp-lfm3'],
+# The -xattn names are the TSLM-Flamingo adapters with the cached media on during decoding (mmd/models/opentslm.py);
+# a run holds either the old or the -xattn name of each, as models without saved scores in a run are skipped.
+ORDER = {'ecg_notes': ['chatts-8b', 'opentslm-flamingo', 'opentslm-flamingo-xattn', 'opentslm-flamingo-gemma',
+                       'opentslm-flamingo-gemma-xattn', 'opentslm-flamingo-gemma270m',
+                       'opentslm-flamingo-gemma270m-xattn', 'opentslm-sp', 'opentslm-sp-gemma270m-rpad',
+                       'opentslm-sp-lfm3'],
          'cxr_notes': ['llava-med', 'huatuogpt-vision-7b', 'bimedix2-4b', 'med-flamingo', 'gemma3-4b',
                        'llama3.2-vision-11b', 'qwen2.5-vl-7b']}
 LABEL = {'chatts-8b': 'ChatTS-8B', 'opentslm-flamingo': 'TSLM-Flamingo (Llama)',
@@ -47,7 +51,9 @@ LABEL = {'chatts-8b': 'ChatTS-8B', 'opentslm-flamingo': 'TSLM-Flamingo (Llama)',
          'llama3.2-vision-11b': 'Llama 3.2 Vision', 'qwen2.5-vl-7b': 'Qwen2.5-VL 7B',
          'opentslm-sp-gemma270m-rpad': 'TSLM-SP (Gemma 270M)', 'opentslm-flamingo-gemma270m': 'TSLM-Flamingo (Gemma 270M)',
          'huatuogpt-vision-7b': 'HuatuoGPT-Vision 7B', 'bimedix2-4b': 'BiMediX2 4B', 'med-flamingo': 'Med-Flamingo 9B',
-         'opentslm-sp-lfm3': 'TSLM-SP (LFM3 1.7B)'}
+         'opentslm-sp-lfm3': 'TSLM-SP (LFM3 1.7B)', 'opentslm-flamingo-xattn': 'TSLM-Flamingo (Llama)',
+         'opentslm-flamingo-gemma-xattn': 'TSLM-Flamingo (Gemma)',
+         'opentslm-flamingo-gemma270m-xattn': 'TSLM-Flamingo (Gemma 270M)'}
 SET_LABEL = {'ecg_notes': 'ECG + note', 'cxr_notes': 'CXR + note'}
 SET_COLOUR = {'ecg_notes': '#e8a317', 'cxr_notes': '#8a5cc2'}
 EXTRA_SET_COLOURS = ('#2a9d8f', '#d1495b', '#6c757d', '#3d5a80')
@@ -70,6 +76,20 @@ def pair(mods) -> tuple:
 
 def mod_name(key: str) -> str:
     return NAME.get(key, key)
+
+
+REF_NAME = {'balanced': 'balanced reference', 'weighted': 'MLE reference'}
+REF_FUSION = {'balanced': 'the balanced late fusion, w = 1/2',
+              'weighted': 'the MLE (stacked) late fusion, w = $w_{\\mathrm{MLE}}$'}
+BIAS_SYMBOL = {'balanced': '$\\Delta w_{1/2} = \\hat w - 1/2$',
+               'weighted': '$\\Delta w_{\\mathrm{MLE}} = \\hat w - w_{\\mathrm{MLE}}$'}
+
+
+def bias_label(first: str, ref: str = 'balanced') -> str:
+    """The paper's name for the multimodal bias towards the first modality against one reference: 'note bias
+    Δw_1/2 = ŵ - 1/2' (balanced reference) or 'note bias Δw_MLE = ŵ - w_MLE' (MLE reference: the stacked,
+    maximum-likelihood late fusion). The data columns keep their names: excess_balanced, excess_weighted."""
+    return f'{first} bias {BIAS_SYMBOL[ref]}'
 
 
 def set_label(modset: str, cfg=None) -> str:
@@ -263,7 +283,7 @@ def ds(y, ref, cf) -> float:
 
 
 def w_grid(step: float) -> np.ndarray:
-    """The late-fusion weights 0, step, ..., 1; the step must divide 0.5 (the equal-weight late fusion is on the grid)."""
+    """The late-fusion weights 0, step, ..., 1; the step must divide 0.5 (the balanced late fusion is on the grid)."""
     n = int(round(1 / step))
     if not np.isclose(n * step, 1) or n % 2:
         raise ValueError(f'w_step = {step}: use a step that divides 0.5, e.g. 0.05')

@@ -11,7 +11,7 @@ here runs on CPU from saved embeddings or saved per-stay scores.
     swap.py          Figure 1: early vs late fusion, with each model's own and swapped encoders (`mmd swap`)
     noteweight.py    Figure 2: the model read on its own late-fusion curve, its weight and excess; S1, the same
                      from a swap of the second modality (`mmd note-weight`)
-    audit.py         Figure 3: the excess weight on training folds against held-out AUROC when an input misleads;
+    audit.py         Figure 3: the bias Δw on training folds against held-out AUROC when an input misleads;
                      S4, the same without selection on the outcome (`mmd audit`)
     pairweight.py    Figure S2: the weight from every swap pair, and the dose-response (`mmd pair-weight`)
     control.py       Figure S3: the same-outcome swap as a control (`mmd same-outcome`)

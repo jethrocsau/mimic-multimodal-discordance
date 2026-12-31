@@ -2,7 +2,7 @@
 input belonging to another patient rather than from it pointing to the other outcome. For a two-modality set with
 modalities first and second (common.pair: the note first when the set has one), each modality is swapped in from a
 donor of the same fold, age band and sex with the opposite outcome (the swap of Figures 2 and 3) or with the same
-outcome (the control), and the discordance sensitivity (DS) of the model and of its equal-weight late fusion is
+outcome (the control), and the discordance sensitivity (DS) of the model and of its balanced late fusion is
 computed for both. A DS near 0 under the same-outcome swap means the score measures conflict about the outcome, not a
 generic mismatch. Reads the saved per-stay scores; 95% intervals by outcome-stratified stay bootstrap.
 
@@ -24,7 +24,7 @@ LOOK = {('model', 'opposite'): dict(marker='o', color='#f47230', mfc='#f47230'),
         ('model', 'same'): dict(marker='o', color='#f47230', mfc='white'),
         ('late', 'opposite'): dict(marker='s', color='#222222', mfc='#222222'),
         ('late', 'same'): dict(marker='s', color='#222222', mfc='white')}
-NAMES = {'model': 'model (early fusion)', 'late': 'equal-weight late fusion'}
+NAMES = {'model': 'model (early fusion)', 'late': 'balanced late fusion'}
 
 
 def one(cfg, model: str, modset: str, state: str, level: str = 'L3', n_boot: int = 300) -> list:
@@ -55,7 +55,7 @@ def table(cfg, modset: str, state: str, models=None, level: str = 'L3', n_boot: 
 
 def chart(t: pd.DataFrame):
     """Rows: models, grouped by set. x: DS when the first modality is swapped in from an opposite-outcome donor
-    (filled) or a same-outcome donor (open), for the model (circles) and its equal-weight late fusion (squares)."""
+    (filled) or a same-outcome donor (open), for the model (circles) and its balanced late fusion (squares)."""
     d = t[t.position == 'first'].reset_index(drop=True)
     sets = list(dict.fromkeys(d.modset))
     y, pos = 0., []

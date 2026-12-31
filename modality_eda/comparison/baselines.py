@@ -24,10 +24,10 @@ Each measure is tested by its Spearman rho over the models with four targets:
         gap_balanced_misleading   model AUROC minus its own late fusion's, where the note misleads
     specific to reliance (rho closer to 0 = better)
         auroc_agree               model AUROC where the calls agree
-        first_auroc               note-only AUROC (note quality, not reliance)
+        first_auroc               note-only AUROC
 
 Usage (on the VM, with MMD_RESULTS_RUN set):
-    python modality_eda/baselines/baselines.py --cohort v2 [--state answer|prompt|output] [--out DIR]
+    python modality_eda/comparison/baselines.py --cohort v2 [--state answer|prompt|output] [--out DIR]
 Writes baselines.csv, baselines_stats.csv, figS6_summary.png (every measure, both panels), figS6_baselines.png
 (one measure per family against each target) and cache/ (per-stay scores).
 """
@@ -60,9 +60,9 @@ MEASURES = {'w_hat': 'effective weight $\\hat w$ (M-BLEND)', 'ds': 'DS, not inve
 FAMILIES = [['w_hat', 'ds'], ['swap_drop', 'swap_acc_drop', 'swap_nfr', 'swap_nfr_correct'],
             ['ablation_drop', 'ablation_rel'], ['shape', 'shapley_share']]
 MAIN = ['w_hat', 'ds', 'swap_drop', 'ablation_drop', 'shape']     # one per family, in figS6_baselines
-HARM = {'contrast': 'note misleads − calls agree\n(model AUROC)',
+HARM = {'contrast': 'model AUROC,\ndiscordant − concordant',
         'gap_balanced_misleading': 'early − late fusion gap,\nnote misleads'}
-CONTROL = {'auroc_agree': 'model AUROC,\ncalls agree', 'first_auroc': 'note-only AUROC'}
+CONTROL = {'auroc_agree': 'model AUROC,\nconcordant', 'first_auroc': 'note-only AUROC'}
 TARGETS = {**HARM, **CONTROL}
 N_BOOT = 2000
 
@@ -224,8 +224,8 @@ def chart_summary(st: pd.DataFrame):
             y += 1
         y += gap
     fig, axes = plt.subplots(1, 2, figsize=(12, .48 * len(MEASURES) + 2.4), sharey=True)
-    panels = [(axes[0], HARM, (-1, 1), 'A. Predicts harm', 'Spearman ρ  (more negative = better)'),
-              (axes[1], CONTROL, (-1, 1), 'B. Specific to reliance (controls)', 'Spearman ρ  (closer to 0 = better)')]
+    panels = [(axes[0], HARM, (-1, 1), 'A. Loss where the note misleads', 'Spearman ρ  (more negative = better)'),
+              (axes[1], CONTROL, (-1, 1), 'B. Controls', 'Spearman ρ  (closer to 0 = better)')]
     for ax, targets, xlim, title, xlabel in panels:
         ax.axhspan(ys['w_hat'] - .45, ys['w_hat'] + .45, color='#fff3c4', zorder=0)
         for j, (y_, lab) in enumerate(targets.items()):
@@ -258,7 +258,13 @@ def main():
     p.add_argument('--state', default=None, help='default: analysis.state in mmd.toml')
     p.add_argument('--models', default='', help='comma list (default: each set\'s models with saved scores)')
     p.add_argument('--out', default=None, help='default: baselines/ in the state\'s audit folder')
+    p.add_argument('--redraw', default=None, metavar='STATS_CSV',
+                   help='only redraw the summary figure from a saved baselines_stats.csv into --out; no scoring')
     a = p.parse_args()
+    if a.redraw:                                                # figure only, from the saved statistics
+        st = fsio.read_csv(a.redraw)
+        print('saved', fsio.savefig(chart_summary(st), f'{a.out}/figS6_summary.png', dpi=160))
+        return
     cfg = load(cohort_version=a.cohort)
     state, level = a.state or cfg.analysis_state, cfg.analysis_level
     folder = f'{cfg.zoo_dir()}/{cfg.analysis_state}'           # where `mmd analyze` wrote each state's audit

@@ -1,8 +1,8 @@
 """Where the early fusion is read (Figure S5, an extension of Figures 1-3): the same summaries for the early fusion read
 at several states of the model, such as a probe on the answer state (the main analysis), a probe on the prompt state,
 or the model's own yes / no log-odds without a probe. Each state's late fusion uses the same state on the
-single-modality inputs. The figure shows late minus early fusion AUROC (Figure 1), the excess weight on the first
-modality (Figure 2) and the Spearman correlation of the training-fold excess with held-out AUROC in each patient group
+single-modality inputs. The figure shows late minus early fusion AUROC (Figure 1), the bias Δw_1/2 towards the first
+modality (Figure 2) and the Spearman correlation of the training-fold bias with held-out AUROC in each patient group
 (Figure 3), one marker per state. DS divides by (AUROC - 0.5), so a weight is not read for an early fusion whose
 AUROC is below CHANCE.
 
@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from .. import fsio
-from .common import ORDER, label, mod_name, set_colour, set_label, style
+from .common import ORDER, bias_label, label, mod_name, set_colour, set_label, style
 
 NAME = {'answer': 'probe on the answer state', 'prompt': 'probe on the prompt state',
         'output': "the model's own yes / no answer"}
@@ -88,7 +88,7 @@ def chart(t: pd.DataFrame, rs: pd.DataFrame):
     ax.axvline(0, color='k', ls='--', lw=.8)
     ax.set_xlabel('late − early fusion AUROC (Figure 1)\n(> 0: the late fusion does better)')
     style(ax, 'a', fontweight='bold', fontsize=11)
-    ax = axes[1]                                         # b: Figure 2, excess weight
+    ax = axes[1]                                         # b: Figure 2, bias Δw_1/2
     lo = np.nanmin(t[t.defined].excess_balanced_lo) if t.defined.any() else -.4
     xmin = min(-.4, lo - .05)
     for r in t.itertuples():
@@ -102,7 +102,7 @@ def chart(t: pd.DataFrame, rs: pd.DataFrame):
                [[r.excess_balanced - r.excess_balanced_lo], [r.excess_balanced_hi - r.excess_balanced]])
     ax.axvline(0, color='k', ls='--', lw=.8)
     ax.set_xlim(left=xmin)
-    ax.set_xlabel(f'excess {fn} weight, ŵ − 0.5 (Figure 2)\n(0 = the equal-weight late fusion)')
+    ax.set_xlabel(f'{bias_label(fn)} (Figure 2)\n(balanced reference; 0 = the balanced late fusion)')
     style(ax, 'b', fontweight='bold', fontsize=11)
     for ax in axes[:2]:
         ax.set_yticks(list(pos.values()), [label(m) for m in pos], fontsize=8.5)
@@ -122,7 +122,7 @@ def chart(t: pd.DataFrame, rs: pd.DataFrame):
                                            'calls agree\n(control)'])
         ax.axhline(0, color='k', ls='--', lw=.8)
         ax.set_ylim(-1.05, 1.05)
-    ax.set_ylabel('Spearman ρ, excess weight from training folds\nvs held-out AUROC (Figure 3)')
+    ax.set_ylabel('Spearman ρ, bias $\\Delta w_{1/2}$ from training folds\nvs held-out AUROC (Figure 3)')
     style(ax, 'c', fontweight='bold', fontsize=11)
     h = [plt.Line2D([], [], ls='', marker=MARK.get(s, {'marker': '^'})['marker'], ms=8, color='#666666',
                     mfc='#666666' if MARK.get(s, {'filled': True})['filled'] else 'white', mec='k', label=NAME.get(s, s))

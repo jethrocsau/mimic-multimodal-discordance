@@ -40,7 +40,7 @@ Each row also keeps the late-fusion curve c(w) (columns c_0.00 ... c_1.00), for 
 (mode, setting, dose, rep), so a rerun gives the same rows. The sweep takes about 2 minutes with 31 workers on 32 cores; the
 figures are drawn from the CSV by figures.py.
 
-    python modality_eda/synthetic/trained_fusion.py [--out DIR] [--reps R] [--jobs N] [--smoke]
+    python modality_eda/recovery/trained_fusion.py [--out DIR] [--reps R] [--jobs N] [--smoke]
     -> trained_fusion_runs.csv
 """
 import argparse
